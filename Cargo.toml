@@ -2,7 +2,7 @@
 name = "tann"
 version = "0.1.0"
 edition = "2021"
-description = "An RDMA Transfer Engine in Rust inspired by Mooncake TENT, architected for Quint formal verification"
+description = "A Sans-I/O RDMA transfer engine in Rust designed for Quint formal verification"
 license = "Apache-2.0"
 
 [features]

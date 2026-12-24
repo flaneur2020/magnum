@@ -1,14 +1,14 @@
 # tann
 
-An RDMA transfer engine in Rust inspired by [Mooncake TENT](https://github.com/kvcache-ai/Mooncake), built around a pure Sans-I/O protocol core for direct [Quint](https://quint-lang.org) formal verification.
+A Sans-I/O RDMA transfer engine in Rust, designed from the ground up for [Quint](https://quint-lang.org) formal verification.
 
 ![tann architecture](assets/architecture.svg)
 
-## Highlights
+## Design
 
-- **TENT-inspired design**: Batch/slice scheduling, SIEVE endpoint caching with deferred reclamation, rail circuit-breaking, and adaptive NIC quota balancing.
-- **Quint-ready by construction**: Deterministic protocol state machine with a 1-to-1 Quint spec (`quint/rdma_transfer_engine.qnt`) and automated ITF trace conformance tests.
-- **Pluggable I/O**: Fault-injectable in-memory RDMA simulator, optional dynamic `libibverbs` loader (`--features ibverbs`), and in-memory or TCP control planes.
+- **Pure Sans-I/O Protocol Core**: All transfer scheduling, retries, timeouts, and endpoint lifecycles live in a deterministic state machine (`Action → step() → Effects`), completely decoupled from I/O.
+- **Formal Verification & Conformance**: A 1-to-1 Quint specification (`quint/rdma_transfer_engine.qnt`) checks safety invariants and replays ITF traces directly against the Rust core.
+- **Resilient Multi-Rail Transport**: SIEVE endpoint caching with safe deferred reclamation, circuit-breaking rail failover, adaptive NIC quota balancing, and pluggable RDMA/control backends.
 
 ## Quick Start
 
