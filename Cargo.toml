@@ -1,0 +1,20 @@
+[package]
+name = "tann"
+version = "0.1.0"
+edition = "2021"
+description = "An RDMA Transfer Engine in Rust inspired by Mooncake TENT, architected for Quint formal verification"
+license = "Apache-2.0"
+
+[features]
+default = []
+# Enable dynamic libibverbs.so.1 loading via dlopen/dlsym
+ibverbs = ["dep:libc"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

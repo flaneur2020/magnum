@@ -1,0 +1,193 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::rail::RailMonitor;
+use crate::sieve::SieveEndpointStore;
+use crate::types::{
+    BatchId, EndpointId, Notification, OpCode, PostPath, SegmentId, SliceId, TaskId, TaskStatus,
+    TimestampNs, TransferRequest, TransferStatus,
+};
+
+/// Protocol-level configuration shared between Rust and the Quint specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolConfig {
+    pub num_qps_per_endpoint: usize,
+    pub max_qp_wr: usize,
+    pub max_endpoints: usize,
+    pub max_retry_count: u32,
+    pub block_size: u64,
+    pub slice_timeout_ns: TimestampNs,
+    pub rail_error_threshold: u32,
+    pub rail_error_window_ns: TimestampNs,
+    pub rail_cooldown_ns: TimestampNs,
+    pub rail_max_cooldown_ns: TimestampNs,
+}
+
+impl Default for ProtocolConfig {
+    fn default() -> Self {
+        Self {
+            num_qps_per_endpoint: 4,
+            max_qp_wr: 256,
+            max_endpoints: 1024,
+            max_retry_count: 8,
+            block_size: 65536,
+            slice_timeout_ns: 10_000_000_000,
+            rail_error_threshold: 3,
+            rail_error_window_ns: 10_000_000_000,
+            rail_cooldown_ns: 30_000_000_000,
+            rail_max_cooldown_ns: 300_000_000_000,
+        }
+    }
+}
+
+/// Lifecycle state of an RDMA endpoint (mirrors TENT `EndPointStatus` + explicit `Reclaimed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EndpointStatus {
+    Handshaking,
+    Ready,
+    Reset,
+    Reclaimed,
+}
+
+/// Protocol state of a single RDMA endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointRecord {
+    pub id: EndpointId,
+    pub path: PostPath,
+    pub status: EndpointStatus,
+    /// Number of inflight work requests per QP (`0..=max_qp_wr`).
+    pub qp_wr_depth: Vec<usize>,
+    /// Total inflight slices across all QPs on this endpoint.
+    pub inflight_count: usize,
+}
+
+impl EndpointRecord {
+    pub fn new(id: EndpointId, path: PostPath, num_qps: usize) -> Self {
+        Self {
+            id,
+            path,
+            status: EndpointStatus::Handshaking,
+            qp_wr_depth: vec![0; num_qps],
+            inflight_count: 0,
+        }
+    }
+}
+
+/// Explicit state of an RDMA slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SliceState {
+    Queued,
+    Inflight { ep_id: EndpointId, qp_index: usize },
+    Completed,
+    Failed,
+    Timeout,
+    Canceled,
+}
+
+impl SliceState {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            SliceState::Completed
+                | SliceState::Failed
+                | SliceState::Timeout
+                | SliceState::Canceled
+        )
+    }
+}
+
+/// Protocol state of a single slice belonging to a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceRecord {
+    pub id: SliceId,
+    pub task_id: TaskId,
+    pub opcode: OpCode,
+    pub source_addr: u64,
+    pub target_segment: SegmentId,
+    pub target_addr: u64,
+    pub length: u64,
+    pub state: SliceState,
+    pub retry_count: u32,
+    pub enqueue_ts: TimestampNs,
+    pub submit_ts: TimestampNs,
+}
+
+/// Protocol state of a single transfer task (1 `TransferRequest` split into `num_slices` slices).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: TaskId,
+    pub batch_id: BatchId,
+    pub request: TransferRequest,
+    pub slice_ids: Vec<SliceId>,
+    pub num_slices: usize,
+    pub success_slices: usize,
+    pub failed_slices: usize,
+    pub resolved_slices: usize,
+    pub transferred_bytes: u64,
+    pub first_error: Option<TransferStatus>,
+    pub status: TransferStatus,
+}
+
+impl TaskRecord {
+    pub fn task_status(&self) -> TaskStatus {
+        TaskStatus {
+            status: self.status,
+            transferred_bytes: self.transferred_bytes,
+        }
+    }
+}
+
+/// Protocol state of a transfer batch containing multiple tasks and an optional notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchRecord {
+    pub id: BatchId,
+    pub max_size: usize,
+    pub task_ids: Vec<TaskId>,
+    pub notification: Option<(SegmentId, Notification)>,
+    pub notification_sent: bool,
+}
+
+/// Complete, deterministic, serializable protocol state of the transfer engine.
+/// Directly corresponds to the state variables of `quint/rdma_transfer_engine.qnt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineState {
+    pub config: ProtocolConfig,
+    pub now_ns: TimestampNs,
+    pub next_batch_id: u64,
+    pub next_task_id: u64,
+    pub next_slice_id: u64,
+    pub next_endpoint_id: u64,
+    pub batches: BTreeMap<BatchId, BatchRecord>,
+    pub tasks: BTreeMap<TaskId, TaskRecord>,
+    pub slices: BTreeMap<SliceId, SliceRecord>,
+    pub endpoints: BTreeMap<EndpointId, EndpointRecord>,
+    pub sieve: SieveEndpointStore,
+    pub rails: RailMonitor,
+}
+
+impl EngineState {
+    pub fn new(config: ProtocolConfig) -> Self {
+        let sieve = SieveEndpointStore::new(config.max_endpoints);
+        let rails = RailMonitor::new(
+            config.rail_error_threshold,
+            config.rail_error_window_ns,
+            config.rail_cooldown_ns,
+            config.rail_max_cooldown_ns,
+        );
+        Self {
+            config,
+            now_ns: 0,
+            next_batch_id: 1,
+            next_task_id: 1,
+            next_slice_id: 1,
+            next_endpoint_id: 1,
+            batches: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+            slices: BTreeMap::new(),
+            endpoints: BTreeMap::new(),
+            sieve,
+            rails,
+        }
+    }
+}
