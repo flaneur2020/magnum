@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 520" width="920" height="520" role="img" aria-label="tann RDMA Transfer Engine Architecture">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font-family: 'Virgil', 'Segoe Print', 'Comic Sans MS', 'Chalkboard SE', cursive, sans-serif; font-size: 20px; font-weight: 700; fill: #1e1e1e; }
+      .label { font-family: 'Virgil', 'Segoe Print', 'Comic Sans MS', 'Chalkboard SE', cursive, sans-serif; font-size: 16px; font-weight: 700; fill: #1e1e1e; }
+      .sub { font-family: 'Virgil', 'Segoe Print', 'Comic Sans MS', 'Chalkboard SE', cursive, sans-serif; font-size: 13px; fill: #495057; }
+      .edge-label { font-family: 'Virgil', 'Segoe Print', 'Comic Sans MS', 'Chalkboard SE', cursive, sans-serif; font-size: 12.5px; fill: #343a40; }
+      .sketch { stroke: #1e1e1e; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+      .sketch-dashed { stroke: #5f3dc4; stroke-width: 2; stroke-dasharray: 7 5; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+      .arrow { stroke: #1e1e1e; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+    </style>
+
+    <marker id="ah" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 2 L 10 6 L 1 10" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="ah-purple" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 2 L 10 6 L 1 10" fill="none" stroke="#5f3dc4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect class="bg" x="0" y="0" width="920" height="520" rx="14"/>
+
+  <!-- Subtle dot grid like Excalidraw -->
+  <g fill="#e9ecef" opacity="0.7">
+    <circle cx="30" cy="30" r="1.5"/><circle cx="90" cy="30" r="1.5"/><circle cx="150" cy="30" r="1.5"/><circle cx="210" cy="30" r="1.5"/><circle cx="270" cy="30" r="1.5"/><circle cx="330" cy="30" r="1.5"/><circle cx="390" cy="30" r="1.5"/><circle cx="450" cy="30" r="1.5"/><circle cx="510" cy="30" r="1.5"/><circle cx="570" cy="30" r="1.5"/><circle cx="630" cy="30" r="1.5"/><circle cx="690" cy="30" r="1.5"/><circle cx="750" cy="30" r="1.5"/><circle cx="810" cy="30" r="1.5"/><circle cx="870" cy="30" r="1.5"/>
+    <circle cx="30" cy="490" r="1.5"/><circle cx="90" cy="490" r="1.5"/><circle cx="150" cy="490" r="1.5"/><circle cx="210" cy="490" r="1.5"/><circle cx="270" cy="490" r="1.5"/><circle cx="330" cy="490" r="1.5"/><circle cx="390" cy="490" r="1.5"/><circle cx="450" cy="490" r="1.5"/><circle cx="510" cy="490" r="1.5"/><circle cx="570" cy="490" r="1.5"/><circle cx="630" cy="490" r="1.5"/><circle cx="690" cy="490" r="1.5"/><circle cx="750" cy="490" r="1.5"/><circle cx="810" cy="490" r="1.5"/><circle cx="870" cy="490" r="1.5"/>
+  </g>
+
+  <!-- Title -->
+  <text x="460" y="38" text-anchor="middle" class="title">tann — Sans-I/O RDMA Transfer Engine</text>
+
+  <!-- Top Box: TransferEngine API (Blue) -->
+  <g transform="translate(115, 62)">
+    <rect x="3" y="3" width="430" height="68" rx="12" fill="#a5d8ff" opacity="0.45"/>
+    <rect x="0" y="0" width="430" height="68" rx="12" fill="#e7f5ff" class="sketch"/>
+    <text x="215" y="29" text-anchor="middle" class="label">TransferEngine API</text>
+    <text x="215" y="51" text-anchor="middle" class="sub">Memory · Segments · Batches · Notifications</text>
+  </g>
+
+  <!-- Middle Box: Pure Sans-I/O Protocol Core (Warm Yellow) -->
+  <g transform="translate(65, 178)">
+    <rect x="4" y="4" width="530" height="162" rx="14" fill="#ffec99" opacity="0.5"/>
+    <rect x="0" y="0" width="530" height="162" rx="14" fill="#fff9db" class="sketch"/>
+    <text x="265" y="28" text-anchor="middle" class="label">Pure Sans-I/O Protocol Core</text>
+    <text x="265" y="49" text-anchor="middle" class="sub">Action → step(state) → Effects  (Deterministic Clock &amp; Invariants)</text>
+
+    <!-- Inner pills -->
+    <g transform="translate(22, 68)">
+      <rect x="0" y="0" width="148" height="72" rx="10" fill="#ffffff" class="sketch"/>
+      <text x="74" y="30" text-anchor="middle" class="label" style="font-size:14px">Batch / Slice</text>
+      <text x="74" y="51" text-anchor="middle" class="sub" style="font-size:12px">Split · Retry · Timeout</text>
+    </g>
+
+    <g transform="translate(191, 68)">
+      <rect x="0" y="0" width="148" height="72" rx="10" fill="#ffffff" class="sketch"/>
+      <text x="74" y="30" text-anchor="middle" class="label" style="font-size:14px">SIEVE Store</text>
+      <text x="74" y="51" text-anchor="middle" class="sub" style="font-size:12px">Evict · Safe Reclaim</text>
+    </g>
+
+    <g transform="translate(360, 68)">
+      <rect x="0" y="0" width="148" height="72" rx="10" fill="#ffffff" class="sketch"/>
+      <text x="74" y="30" text-anchor="middle" class="label" style="font-size:14px">Rail &amp; Quota</text>
+      <text x="74" y="51" text-anchor="middle" class="sub" style="font-size:12px">Failover · NIC Balance</text>
+    </g>
+  </g>
+
+  <!-- Right Box: Quint Formal Verification (Lavender) -->
+  <g transform="translate(675, 178)">
+    <rect x="4" y="4" width="210" height="162" rx="14" fill="#d0bfff" opacity="0.5"/>
+    <rect x="0" y="0" width="210" height="162" rx="14" fill="#f3f0ff" class="sketch" style="stroke:#5f3dc4"/>
+    <text x="105" y="34" text-anchor="middle" class="label" style="fill:#5f3dc4">Quint Spec</text>
+    <text x="105" y="56" text-anchor="middle" class="sub" style="fill:#5f3dc4">1-to-1 State Model</text>
+    <line x1="24" y1="72" x2="186" y2="72" stroke="#d0bfff" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="105" y="96" text-anchor="middle" class="sub">• Safety Invariants</text>
+    <text x="105" y="118" text-anchor="middle" class="sub">• ITF Trace Replay</text>
+    <text x="105" y="140" text-anchor="middle" class="sub">• MBT Conformance</text>
+  </g>
+
+  <!-- Bottom Left: RDMA Backend (Soft Green) -->
+  <g transform="translate(65, 405)">
+    <rect x="3" y="3" width="248" height="78" rx="12" fill="#b2f2bb" opacity="0.5"/>
+    <rect x="0" y="0" width="248" height="78" rx="12" fill="#ebfbee" class="sketch"/>
+    <text x="124" y="32" text-anchor="middle" class="label">RDMA Backend</text>
+    <text x="124" y="55" text-anchor="middle" class="sub">Simulated Fabric · libibverbs</text>
+  </g>
+
+  <!-- Bottom Right: Control Plane (Soft Coral) -->
+  <g transform="translate(347, 405)">
+    <rect x="3" y="3" width="248" height="78" rx="12" fill="#ffc9c9" opacity="0.5"/>
+    <rect x="0" y="0" width="248" height="78" rx="12" fill="#fff5f5" class="sketch"/>
+    <text x="124" y="32" text-anchor="middle" class="label">Control Plane</text>
+    <text x="124" y="55" text-anchor="middle" class="sub">In-Memory · TCP / JSON RPC</text>
+  </g>
+
+  <!-- Arrows -->
+  <!-- API <-> Core -->
+  <path d="M 330 130 C 332 148, 328 160, 330 175" class="arrow" marker-end="url(#ah)" marker-start="url(#ah)"/>
+  <text x="342" y="158" class="edge-label">Actions / Status</text>
+
+  <!-- Core <-> Quint -->
+  <path d="M 598 259 C 625 256, 648 262, 672 259" class="sketch-dashed" marker-start="url(#ah-purple)" marker-end="url(#ah-purple)"/>
+  <text x="635" y="247" text-anchor="middle" class="edge-label" style="fill:#5f3dc4">ITF</text>
+  <text x="635" y="278" text-anchor="middle" class="edge-label" style="fill:#5f3dc4">traces</text>
+
+  <!-- Core -> RDMA Backend -->
+  <path d="M 190 342 C 188 364, 192 380, 190 402" class="arrow" marker-end="url(#ah)" marker-start="url(#ah)"/>
+  <text x="200" y="377" class="edge-label">WRs / CQs</text>
+
+  <!-- Core -> Control Plane -->
+  <path d="M 470 342 C 472 364, 468 380, 470 402" class="arrow" marker-end="url(#ah)" marker-start="url(#ah)"/>
+  <text x="480" y="377" class="edge-label">Handshake</text>
+</svg>
