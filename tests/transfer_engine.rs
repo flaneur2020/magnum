@@ -6,6 +6,7 @@ use magnum::backend::GdrRegistrationKind;
 use magnum::control::{
     ControlPlane, GrpcControlPlane, InMemoryControlFabric, PeerDirectory, StaticPeerDirectory,
 };
+use magnum::memory::MemorySpace;
 use magnum::topology::{MemType, Topology};
 use magnum::{
     GdrMode, MemoryOptions, NicId, Notification, OpCode, RdmaParams, TransferEngine,
@@ -564,7 +565,7 @@ fn sharded_workers_isolate_progress_and_run_concurrently_over_grpc() {
     workers.stop();
     node_a.check_invariants().unwrap();
     node_b.check_invariants().unwrap();
-    assert_eq!(node_a.active_resource_counts(), (0, 0, 0, 0));
+    assert!(node_a.active_resource_counts().is_quiescent());
 }
 
 #[test]
@@ -781,6 +782,10 @@ fn gpu_host_staging_fallback_and_force_direct_rejection() {
         node_a.buffer_gdr_kind(gpu_src),
         Some(GdrRegistrationKind::Host)
     );
+    assert_eq!(
+        node_a.buffer_staging_location(gpu_src).as_deref(),
+        Some("cpu:0")
+    );
 
     let payload: Vec<u8> = (0..12288).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
     node_a.write_local_buffer(gpu_src, 0, &payload).unwrap();
@@ -868,6 +873,131 @@ fn gpu_host_staging_fallback_and_force_direct_rejection() {
         err.to_string().contains("GPUDirect RDMA"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn numa_local_gpu_staging_and_resilient_h2d_error_cleanup() {
+    let fabric = SimRdmaFabric::new();
+    let control = InMemoryControlFabric::new();
+    let clock = Arc::new(VirtualClock::new(100));
+
+    // 2 GPUs on 2 NUMA nodes: cuda:0 -> NUMA 0, cuda:1 -> NUMA 1
+    let topo = Topology::synthetic_gpu(2, 1, 2, 200);
+    let backend_a = fabric.attach_node("numa-a", &topo);
+    let backend_b = fabric.attach_node("numa-b", &topo);
+    backend_a.set_gdr_capabilities(false, false);
+
+    let mut params = RdmaParams::default();
+    params.workers.num_workers = 1;
+    params.workers.max_retry_count = 1;
+    params.workers.block_size = 4096;
+    params.gdr_mode = GdrMode::Auto;
+
+    let node_a = TransferEngine::builder(
+        "numa-a",
+        topo.clone(),
+        backend_a.memory_space(),
+        backend_a.clone(),
+        control.attach_node("sim://numa-a:9000"),
+    )
+    .params(params.clone())
+    .clock(clock.clone())
+    .build()
+    .unwrap();
+    let node_b = TransferEngine::builder(
+        "numa-b",
+        topo,
+        backend_b.memory_space(),
+        backend_b,
+        control.attach_node("sim://numa-b:9000"),
+    )
+    .params(params)
+    .clock(clock)
+    .build()
+    .unwrap();
+
+    // Verify NUMA-local staging placement: cuda:0 -> cpu:0, cuda:1 -> cpu:1
+    let gpu0 = node_a
+        .allocate_local_memory(
+            4096,
+            MemoryOptions {
+                location: "cuda:0".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let gpu1 = node_a
+        .allocate_local_memory(
+            4096,
+            MemoryOptions {
+                location: "cuda:1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(node_a.buffer_staging_location(gpu0).as_deref(), Some("cpu:0"));
+    assert_eq!(node_a.buffer_staging_location(gpu1).as_deref(), Some("cpu:1"));
+
+    // Verify fault-resilient draining: if a staged Read's GPU buffer is freed mid-flight
+    // so the H2D copy fails, poll_once must NOT wedge the slice in Inflight or leak quota.
+    let remote_host = node_b
+        .allocate_local_memory(
+            4096,
+            MemoryOptions {
+                location: "cpu:0".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    node_b.write_local_buffer(remote_host, 0, &[0xEE; 4096]).unwrap();
+
+    backend_a.configure_faults(|f| {
+        f.defer_completions = true;
+    });
+
+    let seg_b = node_a.open_segment("numa-b").unwrap();
+    let batch = node_a.allocate_batch(1).unwrap();
+    node_a
+        .submit_transfer(
+            batch,
+            vec![TransferRequest {
+                opcode: OpCode::Read,
+                source_addr: gpu1,
+                target_id: seg_b,
+                target_addr: remote_host,
+                length: 4096,
+            }],
+        )
+        .unwrap();
+
+    // Wait until the staged RDMA Read WQE is posted and in-flight
+    for _ in 0..50 {
+        let _ = node_a.poll_once();
+        if backend_a.pending_wr_count() > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(backend_a.pending_wr_count(), 1);
+
+    // Free only the destination GPU buffer in MemorySpace so H2D copy_between fails
+    // while the staging buffer still completes its RDMA Read.
+    backend_a.memory_space().free(gpu1).unwrap();
+    assert!(backend_a.deliver_deferred_wr(0, None).unwrap());
+
+    // poll_once surfaces the H2D error, yet transitions the slice cleanly to Failed
+    // (no wedged Inflight slice, no leaked quota, invariants hold!).
+    let poll_res = node_a.poll_once();
+    assert!(poll_res.is_err(), "expected H2D copy error to be surfaced");
+    assert_eq!(
+        node_a.get_overall_status(batch).unwrap().status,
+        TransferStatus::Failed
+    );
+    node_a.free_batch(batch).unwrap();
+    // Drain endpoint reclamation after reset
+    let _ = node_a.poll_once();
+    node_a.check_invariants().unwrap();
+    assert!(node_a.active_resource_counts().is_quiescent());
 }
 
 #[test]

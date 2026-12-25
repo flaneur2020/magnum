@@ -77,6 +77,25 @@ pub struct TaskStatus {
     pub transferred_bytes: u64,
 }
 
+/// Named snapshot of live protocol resources across one or all engine shards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceCounts {
+    pub queued_slices: usize,
+    pub inflight_slices: usize,
+    pub sieve_waiting: usize,
+    pub active_quota_bytes: u64,
+}
+
+impl ResourceCounts {
+    /// Returns `true` when zero slices, waiting endpoints, or quota bytes remain active.
+    pub fn is_quiescent(self) -> bool {
+        self.queued_slices == 0
+            && self.inflight_slices == 0
+            && self.sieve_waiting == 0
+            && self.active_quota_bytes == 0
+    }
+}
+
 /// Memory access permissions for registered buffers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Permission {

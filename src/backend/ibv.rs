@@ -1,11 +1,12 @@
 //! Dynamic `libibverbs.so.1` loader with GPUDirect RDMA (`ibv_reg_dmabuf_mr`) support.
 //!
-//! Loads `libibverbs.so.1` at runtime via `dlopen`/`dlsym` so `magnum` compiles
-//! without requiring `infiniband/verbs.h` development headers at build time.
+//! Loads `libibverbs.so.1` at runtime via [`crate::dynlib::DynLib`] so `magnum`
+//! compiles without requiring `infiniband/verbs.h` development headers at build time.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 
+use crate::dynlib::DynLib;
 use crate::error::{MagnumError, Result};
 use crate::types::Permission;
 
@@ -66,7 +67,7 @@ type FnDeregMr = unsafe extern "C" fn(*mut IbvMr) -> c_int;
 
 /// Dynamically loaded `libibverbs.so.1` symbol table (including optional DMA-BUF GDR).
 pub struct IbvLoader {
-    handle: *mut c_void,
+    _lib: DynLib,
     ibv_get_device_list: FnGetDeviceList,
     ibv_free_device_list: FnFreeDeviceList,
     ibv_get_device_name: FnGetDeviceName,
@@ -79,53 +80,32 @@ pub struct IbvLoader {
     ibv_dereg_mr: FnDeregMr,
 }
 
-unsafe impl Send for IbvLoader {}
-unsafe impl Sync for IbvLoader {}
-
 impl IbvLoader {
     pub fn load() -> Result<Self> {
-        let lib_name = CString::new("libibverbs.so.1").unwrap();
-        let handle = unsafe { libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            return Err(MagnumError::Transport(
-                "failed to dlopen libibverbs.so.1".into(),
-            ));
-        }
-
-        unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T> {
-            let cname = CString::new(name).unwrap();
-            let ptr = libc::dlsym(handle, cname.as_ptr());
-            if ptr.is_null() {
-                return Err(MagnumError::Transport(format!(
-                    "missing symbol {name} in libibverbs.so.1"
-                )));
-            }
-            Ok(std::mem::transmute_copy(&ptr))
-        }
-
-        unsafe fn load_opt_sym<T>(handle: *mut c_void, name: &str) -> Option<T> {
-            let cname = CString::new(name).unwrap();
-            let ptr = libc::dlsym(handle, cname.as_ptr());
-            if ptr.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute_copy(&ptr))
-            }
-        }
-
+        let lib = DynLib::open(&["libibverbs.so.1"])?;
         unsafe {
+            let ibv_get_device_list = lib.symbol("ibv_get_device_list")?;
+            let ibv_free_device_list = lib.symbol("ibv_free_device_list")?;
+            let ibv_get_device_name = lib.symbol("ibv_get_device_name")?;
+            let ibv_open_device = lib.symbol("ibv_open_device")?;
+            let ibv_close_device = lib.symbol("ibv_close_device")?;
+            let ibv_alloc_pd = lib.symbol("ibv_alloc_pd")?;
+            let ibv_dealloc_pd = lib.symbol("ibv_dealloc_pd")?;
+            let ibv_reg_mr = lib.symbol("ibv_reg_mr")?;
+            let ibv_reg_dmabuf_mr = lib.optional_symbol("ibv_reg_dmabuf_mr");
+            let ibv_dereg_mr = lib.symbol("ibv_dereg_mr")?;
             Ok(Self {
-                handle,
-                ibv_get_device_list: load_sym(handle, "ibv_get_device_list")?,
-                ibv_free_device_list: load_sym(handle, "ibv_free_device_list")?,
-                ibv_get_device_name: load_sym(handle, "ibv_get_device_name")?,
-                ibv_open_device: load_sym(handle, "ibv_open_device")?,
-                ibv_close_device: load_sym(handle, "ibv_close_device")?,
-                ibv_alloc_pd: load_sym(handle, "ibv_alloc_pd")?,
-                ibv_dealloc_pd: load_sym(handle, "ibv_dealloc_pd")?,
-                ibv_reg_mr: load_sym(handle, "ibv_reg_mr")?,
-                ibv_reg_dmabuf_mr: load_opt_sym(handle, "ibv_reg_dmabuf_mr"),
-                ibv_dereg_mr: load_sym(handle, "ibv_dereg_mr")?,
+                _lib: lib,
+                ibv_get_device_list,
+                ibv_free_device_list,
+                ibv_get_device_name,
+                ibv_open_device,
+                ibv_close_device,
+                ibv_alloc_pd,
+                ibv_dealloc_pd,
+                ibv_reg_mr,
+                ibv_reg_dmabuf_mr,
+                ibv_dereg_mr,
             })
         }
     }
@@ -265,15 +245,5 @@ impl IbvLoader {
             )));
         }
         Ok(())
-    }
-}
-
-impl Drop for IbvLoader {
-    fn drop(&mut self) {
-        if !self.handle.is_null() {
-            unsafe {
-                libc::dlclose(self.handle);
-            }
-        }
     }
 }

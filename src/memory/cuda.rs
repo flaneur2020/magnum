@@ -1,13 +1,13 @@
 //! Dynamic CUDA Driver API (`libcuda.so.1`) loader and GPU VRAM [`MemorySpace`].
 //!
-//! Loads `libcuda.so.1` via `dlopen`/`dlsym` at runtime so `magnum` compiles
-//! cleanly without requiring the CUDA Toolkit at build time.
+//! Loads `libcuda.so.1` via [`crate::dynlib::DynLib`] at runtime so `magnum`
+//! compiles cleanly without requiring the CUDA Toolkit at build time.
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::os::raw::{c_int, c_uint, c_void};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::dynlib::DynLib;
 use crate::error::{MagnumError, Result};
 use crate::memory::{
     find_containing_entry, find_containing_entry_mut, DmaBufInfo, MemorySpace,
@@ -34,6 +34,7 @@ type FnCuMemAlloc = unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult;
 type FnCuMemFree = unsafe extern "C" fn(CuDevicePtr) -> CuResult;
 type FnCuMemcpyHtoD = unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult;
 type FnCuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult;
+type FnCuMemcpyDtoD = unsafe extern "C" fn(CuDevicePtr, CuDevicePtr, usize) -> CuResult;
 type FnCuPointerSetAttribute =
     unsafe extern "C" fn(*const c_void, c_uint, CuDevicePtr) -> CuResult;
 type FnCuMemGetHandleForAddressRange =
@@ -41,8 +42,7 @@ type FnCuMemGetHandleForAddressRange =
 
 /// Dynamically loaded CUDA Driver API (`libcuda.so.1`) symbol table.
 pub struct CudaLoader {
-    handle: *mut c_void,
-    cu_init: FnCuInit,
+    _lib: DynLib,
     cu_device_get_count: FnCuDeviceGetCount,
     cu_device_get: FnCuDeviceGet,
     cu_device_get_attribute: FnCuDeviceGetAttribute,
@@ -53,79 +53,52 @@ pub struct CudaLoader {
     cu_mem_free: FnCuMemFree,
     cu_memcpy_htod: FnCuMemcpyHtoD,
     cu_memcpy_dtoh: FnCuMemcpyDtoH,
+    cu_memcpy_dtod: FnCuMemcpyDtoD,
     cu_pointer_set_attribute: FnCuPointerSetAttribute,
     cu_mem_get_handle_for_address_range: Option<FnCuMemGetHandleForAddressRange>,
 }
 
-unsafe impl Send for CudaLoader {}
-unsafe impl Sync for CudaLoader {}
-
 impl CudaLoader {
     pub fn load() -> Result<Arc<Self>> {
-        let mut handle = std::ptr::null_mut();
-        for lib in ["libcuda.so.1", "libcuda.so"] {
-            let cname = CString::new(lib).unwrap();
-            handle = unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            if !handle.is_null() {
-                break;
-            }
-        }
-        if handle.is_null() {
-            return Err(MagnumError::Transport(
-                "failed to dlopen libcuda.so.1".into(),
-            ));
-        }
-
-        unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T> {
-            let cname = CString::new(name).unwrap();
-            let ptr = libc::dlsym(handle, cname.as_ptr());
-            if ptr.is_null() {
-                return Err(MagnumError::Transport(format!(
-                    "missing symbol {name} in libcuda"
-                )));
-            }
-            Ok(std::mem::transmute_copy(&ptr))
-        }
-
-        unsafe fn load_opt_sym<T>(handle: *mut c_void, name: &str) -> Option<T> {
-            let cname = CString::new(name).unwrap();
-            let ptr = libc::dlsym(handle, cname.as_ptr());
-            if ptr.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute_copy(&ptr))
-            }
-        }
-
-        let loader = unsafe {
-            let cu_init: FnCuInit = load_sym(handle, "cuInit")?;
+        let lib = DynLib::open(&["libcuda.so.1", "libcuda.so"])?;
+        unsafe {
+            let cu_init: FnCuInit = lib.symbol("cuInit")?;
             let rc = cu_init(0);
             if rc != CUDA_SUCCESS {
-                libc::dlclose(handle);
                 return Err(MagnumError::Transport(format!("cuInit failed with {rc}")));
             }
-            Self {
-                handle,
-                cu_init,
-                cu_device_get_count: load_sym(handle, "cuDeviceGetCount")?,
-                cu_device_get: load_sym(handle, "cuDeviceGet")?,
-                cu_device_get_attribute: load_sym(handle, "cuDeviceGetAttribute")?,
-                cu_device_primary_ctx_retain: load_sym(handle, "cuDevicePrimaryCtxRetain")?,
-                cu_device_primary_ctx_release: load_sym(handle, "cuDevicePrimaryCtxRelease")?,
-                cu_ctx_set_current: load_sym(handle, "cuCtxSetCurrent")?,
-                cu_mem_alloc: load_sym(handle, "cuMemAlloc_v2")?,
-                cu_mem_free: load_sym(handle, "cuMemFree_v2")?,
-                cu_memcpy_htod: load_sym(handle, "cuMemcpyHtoD_v2")?,
-                cu_memcpy_dtoh: load_sym(handle, "cuMemcpyDtoH_v2")?,
-                cu_pointer_set_attribute: load_sym(handle, "cuPointerSetAttribute")?,
-                cu_mem_get_handle_for_address_range: load_opt_sym(
-                    handle,
-                    "cuMemGetHandleForAddressRange",
-                ),
-            }
-        };
-        let _ = loader.cu_init;
-        Ok(Arc::new(loader))
+            let cu_device_get_count = lib.symbol("cuDeviceGetCount")?;
+            let cu_device_get = lib.symbol("cuDeviceGet")?;
+            let cu_device_get_attribute = lib.symbol("cuDeviceGetAttribute")?;
+            let cu_device_primary_ctx_retain = lib.symbol("cuDevicePrimaryCtxRetain")?;
+            let cu_device_primary_ctx_release = lib.symbol("cuDevicePrimaryCtxRelease")?;
+            let cu_ctx_set_current = lib.symbol("cuCtxSetCurrent")?;
+            let cu_mem_alloc = lib.symbol("cuMemAlloc_v2")?;
+            let cu_mem_free = lib.symbol("cuMemFree_v2")?;
+            let cu_memcpy_htod = lib.symbol("cuMemcpyHtoD_v2")?;
+            let cu_memcpy_dtoh = lib.symbol("cuMemcpyDtoH_v2")?;
+            let cu_memcpy_dtod = lib.symbol("cuMemcpyDtoD_v2")?;
+            let cu_pointer_set_attribute = lib.symbol("cuPointerSetAttribute")?;
+            let cu_mem_get_handle_for_address_range =
+                lib.optional_symbol("cuMemGetHandleForAddressRange");
+
+            Ok(Arc::new(Self {
+                _lib: lib,
+                cu_device_get_count,
+                cu_device_get,
+                cu_device_get_attribute,
+                cu_device_primary_ctx_retain,
+                cu_device_primary_ctx_release,
+                cu_ctx_set_current,
+                cu_mem_alloc,
+                cu_mem_free,
+                cu_memcpy_htod,
+                cu_memcpy_dtoh,
+                cu_memcpy_dtod,
+                cu_pointer_set_attribute,
+                cu_mem_get_handle_for_address_range,
+            }))
+        }
     }
 
     pub fn device_count(&self) -> Result<usize> {
@@ -159,16 +132,6 @@ impl CudaLoader {
     }
 }
 
-impl Drop for CudaLoader {
-    fn drop(&mut self) {
-        if !self.handle.is_null() {
-            unsafe {
-                libc::dlclose(self.handle);
-            }
-        }
-    }
-}
-
 enum CudaOrHostAlloc {
     Host(Box<[u8]>),
     Cuda { device_id: usize, len: usize },
@@ -187,7 +150,8 @@ struct RawCtx(*mut c_void);
 unsafe impl Send for RawCtx {}
 unsafe impl Sync for RawCtx {}
 
-/// Real CUDA VRAM + host [`MemorySpace`] backed by [`CudaLoader`] with O(log N) lookups.
+/// Real CUDA VRAM + host [`MemorySpace`] backed by [`CudaLoader`] with O(log N) lookups
+/// and zero-temp-allocation `copy_between` (direct H2D/D2H/D2D).
 pub struct CudaMemorySpace {
     loader: Arc<CudaLoader>,
     contexts: Mutex<BTreeMap<usize, (CuDevice, RawCtx)>>,
@@ -384,6 +348,77 @@ impl MemorySpace for CudaMemorySpace {
                     )));
                 }
                 Ok(out)
+            }
+        }
+    }
+
+    /// Direct D2H / H2D / D2D copy without intermediate heap allocations.
+    fn copy_between(&self, src_addr: u64, dst_addr: u64, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let len_u64 = len as u64;
+        let (src_dev, dst_dev) = {
+            let allocs = self.allocs.read().unwrap();
+            let (_, src_entry) =
+                find_containing_entry(&allocs, src_addr, len_u64, CudaOrHostAlloc::len_u64)
+                    .ok_or_else(|| {
+                        MagnumError::NotFound(format!(
+                            "source buffer out of bounds: addr={src_addr:#x}, len={len}"
+                        ))
+                    })?;
+            let (_, dst_entry) =
+                find_containing_entry(&allocs, dst_addr, len_u64, CudaOrHostAlloc::len_u64)
+                    .ok_or_else(|| {
+                        MagnumError::NotFound(format!(
+                            "destination buffer out of bounds: addr={dst_addr:#x}, len={len}"
+                        ))
+                    })?;
+            let s = match src_entry {
+                CudaOrHostAlloc::Cuda { device_id, .. } => Some(*device_id),
+                CudaOrHostAlloc::Host(_) => None,
+            };
+            let d = match dst_entry {
+                CudaOrHostAlloc::Cuda { device_id, .. } => Some(*device_id),
+                CudaOrHostAlloc::Host(_) => None,
+            };
+            (s, d)
+        };
+
+        match (src_dev, dst_dev) {
+            (Some(dev), None) => {
+                // Direct D2H into registered host buffer
+                self.set_device_ctx(dev)?;
+                let rc = unsafe { (self.loader.cu_memcpy_dtoh)(dst_addr as *mut c_void, src_addr, len) };
+                if rc != CUDA_SUCCESS {
+                    return Err(MagnumError::Transport(format!("cuMemcpyDtoH_v2 failed: {rc}")));
+                }
+                Ok(())
+            }
+            (None, Some(dev)) => {
+                // Direct H2D from registered host buffer
+                self.set_device_ctx(dev)?;
+                let rc = unsafe { (self.loader.cu_memcpy_htod)(dst_addr, src_addr as *const c_void, len) };
+                if rc != CUDA_SUCCESS {
+                    return Err(MagnumError::Transport(format!("cuMemcpyHtoD_v2 failed: {rc}")));
+                }
+                Ok(())
+            }
+            (Some(dev), Some(_)) => {
+                // Direct D2D copy
+                self.set_device_ctx(dev)?;
+                let rc = unsafe { (self.loader.cu_memcpy_dtod)(dst_addr, src_addr, len) };
+                if rc != CUDA_SUCCESS {
+                    return Err(MagnumError::Transport(format!("cuMemcpyDtoD_v2 failed: {rc}")));
+                }
+                Ok(())
+            }
+            (None, None) => {
+                // Host-to-host copy directly between valid pinned buffers
+                unsafe {
+                    std::ptr::copy(src_addr as *const u8, dst_addr as *mut u8, len);
+                }
+                Ok(())
             }
         }
     }

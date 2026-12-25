@@ -535,26 +535,32 @@ impl ProtocolMachine {
         Ok(())
     }
 
-    fn handle_complete_slice_ok(
+    /// Shared teardown for an `Inflight` slice leaving the wire (completion, error, or timeout):
+    /// decrements QP depth & endpoint `inflight_count`, credits `DeviceQuota`, removes from
+    /// `inflight_slices`, and optionally transitions the endpoint to `Reset` + SIEVE removal.
+    ///
+    /// Returns `Ok(None)` if `slice_id` is no longer `Inflight`, or `Ok(Some((task_id, length, path)))`.
+    fn release_inflight_slice(
         &mut self,
         slice_id: SliceId,
-        now_ns: TimestampNs,
-        out: &mut StepOutcome,
-    ) -> Result<()> {
-        self.advance_clock(now_ns);
+        reset_only_if_ready: Option<bool>,
+        record_latency: bool,
+        effects: &mut Vec<EngineEffect>,
+    ) -> Result<Option<(TaskId, u64, PostPath)>> {
         let slice = self
             .state
             .slices
             .get(&slice_id)
             .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
         let SliceState::Inflight { ep_id, qp_index } = slice.state else {
-            return Ok(());
+            return Ok(None);
         };
         let task_id = slice.task_id;
         let length = slice.length;
-        let latency_sec = (self.state.now_ns.saturating_sub(slice.enqueue_ts) as f64) / 1e9;
+        let latency_sec =
+            record_latency.then(|| (self.state.now_ns.saturating_sub(slice.enqueue_ts) as f64) / 1e9);
 
-        let local_nic = {
+        let (path, should_reset_ep) = {
             let ep = self
                 .state
                 .endpoints
@@ -562,11 +568,40 @@ impl ProtocolMachine {
                 .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
             ep.qp_wr_depth[qp_index] -= 1;
             ep.inflight_count -= 1;
-            ep.path.local_nic
+            let needs_reset = match reset_only_if_ready {
+                None => false,
+                Some(true) => ep.status == EndpointStatus::Ready,
+                Some(false) => ep.status != EndpointStatus::Reset,
+            };
+            if needs_reset {
+                ep.status = EndpointStatus::Reset;
+            }
+            (ep.path, needs_reset)
         };
 
-        self.state.quota.credit(local_nic, length, Some(latency_sec));
+        self.state.quota.credit(path.local_nic, length, latency_sec);
         self.state.inflight_slices.remove(&slice_id);
+
+        if should_reset_ep {
+            self.state.sieve.remove_by_id(ep_id);
+            effects.push(EngineEffect::ResetEndpointQps { ep_id });
+        }
+
+        Ok(Some((task_id, length, path)))
+    }
+
+    fn handle_complete_slice_ok(
+        &mut self,
+        slice_id: SliceId,
+        now_ns: TimestampNs,
+        out: &mut StepOutcome,
+    ) -> Result<()> {
+        self.advance_clock(now_ns);
+        let Some((task_id, length, _)) =
+            self.release_inflight_slice(slice_id, None, true, &mut out.effects)?
+        else {
+            return Ok(());
+        };
         self.state.slices.get_mut(&slice_id).unwrap().state = SliceState::Completed;
         self.resolve_slice_in_task(
             task_id,
@@ -585,39 +620,11 @@ impl ProtocolMachine {
         out: &mut StepOutcome,
     ) -> Result<()> {
         self.advance_clock(now_ns);
-        let slice = self
-            .state
-            .slices
-            .get(&slice_id)
-            .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
-        let SliceState::Inflight { ep_id, qp_index } = slice.state else {
+        let Some((task_id, _, path)) =
+            self.release_inflight_slice(slice_id, Some(true), false, &mut out.effects)?
+        else {
             return Ok(());
         };
-        let task_id = slice.task_id;
-        let length = slice.length;
-
-        let (path, should_reset_ep) = {
-            let ep = self
-                .state
-                .endpoints
-                .get_mut(&ep_id)
-                .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
-            ep.qp_wr_depth[qp_index] -= 1;
-            ep.inflight_count -= 1;
-            let needs_reset = ep.status == EndpointStatus::Ready;
-            if needs_reset {
-                ep.status = EndpointStatus::Reset;
-            }
-            (ep.path, needs_reset)
-        };
-
-        self.state.quota.credit(path.local_nic, length, None);
-        self.state.inflight_slices.remove(&slice_id);
-
-        if should_reset_ep {
-            self.state.sieve.remove_by_id(ep_id);
-            out.effects.push(EngineEffect::ResetEndpointQps { ep_id });
-        }
 
         if !is_flush {
             let now = self.state.now_ns;
@@ -646,44 +653,29 @@ impl ProtocolMachine {
         out: &mut StepOutcome,
     ) -> Result<()> {
         self.advance_clock(now_ns);
-        let slice = self
-            .state
-            .slices
-            .get(&slice_id)
-            .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
-        let SliceState::Inflight { ep_id, qp_index } = slice.state else {
+        {
+            let slice = self
+                .state
+                .slices
+                .get(&slice_id)
+                .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
+            if !matches!(slice.state, SliceState::Inflight { .. }) {
+                return Ok(());
+            }
+            if self.state.now_ns.saturating_sub(slice.enqueue_ts)
+                < self.state.config.slice_timeout_ns
+            {
+                return Err(MagnumError::InvalidState(
+                    "slice has not reached timeout threshold".into(),
+                ));
+            }
+        }
+
+        let Some((task_id, _, path)) =
+            self.release_inflight_slice(slice_id, Some(false), false, &mut out.effects)?
+        else {
             return Ok(());
         };
-        if self.state.now_ns.saturating_sub(slice.enqueue_ts) < self.state.config.slice_timeout_ns {
-            return Err(MagnumError::InvalidState(
-                "slice has not reached timeout threshold".into(),
-            ));
-        }
-        let task_id = slice.task_id;
-        let length = slice.length;
-
-        let (path, should_reset_ep) = {
-            let ep = self
-                .state
-                .endpoints
-                .get_mut(&ep_id)
-                .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
-            ep.qp_wr_depth[qp_index] -= 1;
-            ep.inflight_count -= 1;
-            let needs_reset = ep.status != EndpointStatus::Reset;
-            if needs_reset {
-                ep.status = EndpointStatus::Reset;
-            }
-            (ep.path, needs_reset)
-        };
-
-        self.state.quota.credit(path.local_nic, length, None);
-        self.state.inflight_slices.remove(&slice_id);
-
-        if should_reset_ep {
-            self.state.sieve.remove_by_id(ep_id);
-            out.effects.push(EngineEffect::ResetEndpointQps { ep_id });
-        }
 
         let now = self.state.now_ns;
         self.state
@@ -919,7 +911,25 @@ impl ProtocolMachine {
     /// Check all formal safety invariants mirrored in `quint/rdma_transfer_engine.qnt`.
     pub fn check_invariants(&self) -> std::result::Result<(), InvariantViolation> {
         self.state.sieve.check_invariants()?;
+        let (actual_qp_depth, actual_ep_inflight, actual_nic_bytes) =
+            self.check_slice_invariants()?;
+        self.check_endpoint_invariants(&actual_qp_depth, &actual_ep_inflight)?;
+        self.check_quota_invariants(&actual_nic_bytes)?;
+        self.check_task_invariants()?;
+        Ok(())
+    }
 
+    #[allow(clippy::type_complexity)]
+    fn check_slice_invariants(
+        &self,
+    ) -> std::result::Result<
+        (
+            BTreeMap<(EndpointId, usize), usize>,
+            BTreeMap<EndpointId, usize>,
+            BTreeMap<NicId, u64>,
+        ),
+        InvariantViolation,
+    > {
         let mut actual_qp_depth: BTreeMap<(EndpointId, usize), usize> = BTreeMap::new();
         let mut actual_ep_inflight: BTreeMap<EndpointId, usize> = BTreeMap::new();
         let mut actual_nic_bytes: BTreeMap<NicId, u64> = BTreeMap::new();
@@ -979,6 +989,14 @@ impl ProtocolMachine {
             )));
         }
 
+        Ok((actual_qp_depth, actual_ep_inflight, actual_nic_bytes))
+    }
+
+    fn check_endpoint_invariants(
+        &self,
+        actual_qp_depth: &BTreeMap<(EndpointId, usize), usize>,
+        actual_ep_inflight: &BTreeMap<EndpointId, usize>,
+    ) -> std::result::Result<(), InvariantViolation> {
         for ep in self.state.endpoints.values() {
             let expected_ep_inflight = actual_ep_inflight.get(&ep.id).copied().unwrap_or(0);
             if ep.inflight_count != expected_ep_inflight {
@@ -1011,7 +1029,13 @@ impl ProtocolMachine {
                 )));
             }
         }
+        Ok(())
+    }
 
+    fn check_quota_invariants(
+        &self,
+        actual_nic_bytes: &BTreeMap<NicId, u64>,
+    ) -> std::result::Result<(), InvariantViolation> {
         for (&nic, entry) in &self.state.quota.devices {
             let expected = actual_nic_bytes.get(&nic).copied().unwrap_or(0);
             if entry.active_bytes != expected {
@@ -1021,7 +1045,7 @@ impl ProtocolMachine {
                 )));
             }
         }
-        for (&nic, &expected) in &actual_nic_bytes {
+        for (&nic, &expected) in actual_nic_bytes {
             let actual = self.state.quota.active_bytes(nic);
             if actual != expected {
                 return Err(InvariantViolation(format!(
@@ -1029,7 +1053,10 @@ impl ProtocolMachine {
                 )));
             }
         }
+        Ok(())
+    }
 
+    fn check_task_invariants(&self) -> std::result::Result<(), InvariantViolation> {
         for task in self.state.tasks.values() {
             if task.success_slices + task.failed_slices != task.resolved_slices {
                 return Err(InvariantViolation(format!(
@@ -1087,7 +1114,6 @@ impl ProtocolMachine {
                 )));
             }
         }
-
         Ok(())
     }
 }

@@ -24,6 +24,8 @@
 pub mod backend;
 pub mod control;
 pub mod dst;
+#[cfg(any(feature = "ibverbs", feature = "cuda"))]
+mod dynlib;
 pub mod engine;
 pub mod error;
 pub mod memory;

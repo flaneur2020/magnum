@@ -308,8 +308,8 @@ impl SimWorld {
             self.verify_completed_batches(&mut summary)?;
 
             let all_quiescent = self.nodes.iter().all(|n| {
-                let (q, inf, w, bytes) = n.engine.active_resource_counts();
-                q == 0 && inf == 0 && w == 0 && bytes == 0 && n.handshakes.pending_count() == 0
+                n.engine.active_resource_counts().is_quiescent()
+                    && n.handshakes.pending_count() == 0
             });
             if all_quiescent && self.tracked.iter().all(|t| t.verified) {
                 break;
@@ -318,10 +318,10 @@ impl SimWorld {
 
         // Phase 3: Final quiescence & zero-leak assertions
         for node in &self.nodes {
-            let (q, inf, w, bytes) = node.engine.active_resource_counts();
-            if q != 0 || inf != 0 || w != 0 || bytes != 0 {
+            let counts = node.engine.active_resource_counts();
+            if !counts.is_quiescent() {
                 return Err(MagnumError::InvalidState(format!(
-                    "DST seed {} failed to quiesce on {}: queued={q}, inflight={inf}, waiting={w}, quota_bytes={bytes}",
+                    "DST seed {} failed to quiesce on {}: {counts:?}",
                     self.cfg.seed, node.name
                 )));
             }

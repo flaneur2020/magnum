@@ -6,7 +6,7 @@ use crate::control::ControlPlane;
 use crate::error::{MagnumError, Result};
 use crate::memory::{find_containing_entry, MemorySpace};
 use crate::segment::{BufferDesc, SegmentManager};
-use crate::topology::{location_mem_type, MemType};
+use crate::topology::{location_mem_type, MemType, Topology};
 use crate::types::{GdrMode, MemoryOptions, MrHandle, TransportType};
 
 struct RegisteredBufferMeta {
@@ -16,14 +16,17 @@ struct RegisteredBufferMeta {
     gdr_kind: GdrRegistrationKind,
     /// Companion host bounce buffer allocated when a GPU buffer falls back from GDR to host staging.
     staging_addr: Option<u64>,
+    /// NUMA-local host location string (e.g. `"cpu:1"`) of the companion staging buffer.
+    staging_location: Option<String>,
 }
 
 /// Manages local host/GPU memory allocation, RDMA/GDR registration (DMA-BUF & PeerMem),
-/// host bounce-buffer staging, and local segment publication.
+/// NUMA-local host bounce-buffer staging, and local segment publication.
 ///
 /// Uses O(log N) `BTreeMap` range lookups for staging address translation.
 pub(crate) struct MemoryRegistry {
     gdr_mode: GdrMode,
+    topology: Topology,
     memory: Arc<dyn MemorySpace>,
     backend: Arc<dyn RdmaBackend>,
     control: Arc<dyn ControlPlane>,
@@ -35,6 +38,7 @@ pub(crate) struct MemoryRegistry {
 impl MemoryRegistry {
     pub fn new(
         gdr_mode: GdrMode,
+        topology: Topology,
         memory: Arc<dyn MemorySpace>,
         backend: Arc<dyn RdmaBackend>,
         control: Arc<dyn ControlPlane>,
@@ -42,6 +46,7 @@ impl MemoryRegistry {
     ) -> Self {
         Self {
             gdr_mode,
+            topology,
             memory,
             backend,
             control,
@@ -70,6 +75,14 @@ impl MemoryRegistry {
             .unwrap()
             .get(&addr)
             .map(|m| m.gdr_kind)
+    }
+
+    pub fn staging_location(&self, addr: u64) -> Option<String> {
+        self.registered
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .and_then(|m| m.staging_location.clone())
     }
 
     pub fn register(&self, addr: u64, length: u64, options: MemoryOptions) -> Result<()> {
@@ -158,6 +171,7 @@ impl MemoryRegistry {
                 length,
                 gdr_kind: mr.gdr_kind,
                 staging_addr: None,
+                staging_location: None,
             },
         );
         self.segments.update_local(|desc| {
@@ -218,6 +232,7 @@ impl MemoryRegistry {
                 length,
                 gdr_kind: mr.gdr_kind,
                 staging_addr: None,
+                staging_location: None,
             },
         );
         self.segments.update_local(|desc| {
@@ -244,7 +259,16 @@ impl MemoryRegistry {
         mem_type: MemType,
         options: MemoryOptions,
     ) -> Result<()> {
-        let staging_addr = self.memory.allocate_at(length as usize, "cpu:0")?;
+        // Place the host bounce buffer on the GPU's local NUMA node to avoid
+        // cross-NUMA PCIe copies and steer RDMA traffic to NUMA-local NICs.
+        let numa = self
+            .topology
+            .get_mem_by_name(&options.location)
+            .map(|m| m.numa_node)
+            .unwrap_or(0);
+        let staging_loc = format!("cpu:{numa}");
+
+        let staging_addr = self.memory.allocate_at(length as usize, &staging_loc)?;
         let mr = match self
             .backend
             .register_memory(&MemoryRegSpec::host(staging_addr, length, options.perm))
@@ -264,6 +288,7 @@ impl MemoryRegistry {
                 length,
                 gdr_kind: GdrRegistrationKind::Host,
                 staging_addr: Some(staging_addr),
+                staging_location: Some(staging_loc.clone()),
             },
         );
         self.segments.update_local(|desc| {
@@ -281,7 +306,7 @@ impl MemoryRegistry {
             desc.add_buffer(BufferDesc {
                 addr: staging_addr,
                 length,
-                location: "cpu:0".to_string(),
+                location: staging_loc,
                 transports: vec![TransportType::Rdma],
                 rkeys: Vec::new(),
                 lkeys: mr.lkeys,
