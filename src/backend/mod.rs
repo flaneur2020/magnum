@@ -1,3 +1,4 @@
+pub mod sharded_cq;
 pub mod sim;
 
 #[cfg(feature = "ibverbs")]

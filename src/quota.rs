@@ -8,12 +8,12 @@ use crate::types::NicId;
 /// Per-NIC adaptive latency & load estimator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceQuotaEntry {
-    pub nic_id: NicId,
-    pub bw_gbps: f64,
-    pub numa_node: usize,
-    pub active_bytes: u128,
+    nic_id: NicId,
+    bw_gbps: f64,
+    numa_node: usize,
+    active_bytes: u128,
     /// Smoothed fixed latency overhead (seconds) learned via EWMA.
-    pub beta0: f64,
+    beta0: f64,
 }
 
 impl DeviceQuotaEntry {
@@ -26,6 +26,26 @@ impl DeviceQuotaEntry {
             beta0: 0.0,
         }
     }
+
+    pub fn nic_id(&self) -> NicId {
+        self.nic_id
+    }
+
+    pub fn bw_gbps(&self) -> f64 {
+        self.bw_gbps
+    }
+
+    pub fn numa_node(&self) -> usize {
+        self.numa_node
+    }
+
+    pub fn active_bytes(&self) -> u128 {
+        self.active_bytes
+    }
+
+    pub fn beta0(&self) -> f64 {
+        self.beta0
+    }
 }
 
 /// Adaptive feedback NIC selector owned by [`crate::protocol::EngineState`].
@@ -35,8 +55,8 @@ impl DeviceQuotaEntry {
 /// leaves `Inflight` (`credit`), preventing speculative quota leaks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceQuota {
-    pub devices: BTreeMap<NicId, DeviceQuotaEntry>,
-    pub alpha: f64,
+    devices: BTreeMap<NicId, DeviceQuotaEntry>,
+    alpha: f64,
 }
 
 impl Default for DeviceQuota {
@@ -53,6 +73,14 @@ impl DeviceQuota {
         let mut q = Self::default();
         q.load_topology(topology);
         q
+    }
+
+    pub fn devices(&self) -> &BTreeMap<NicId, DeviceQuotaEntry> {
+        &self.devices
+    }
+
+    pub fn alpha(&self) -> f64 {
+        self.alpha
     }
 
     /// Merge NIC metadata from `topology` while preserving live `active_bytes`

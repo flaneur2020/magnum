@@ -5,6 +5,7 @@
 //! Quint formal specification in `quint/rdma_transfer_engine.qnt`.
 
 pub mod action;
+mod invariants;
 pub mod itf;
 pub mod machine;
 pub mod state;

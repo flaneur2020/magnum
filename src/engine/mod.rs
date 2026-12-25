@@ -1,10 +1,11 @@
+pub(crate) mod ids;
 mod memory_registry;
 mod shard;
 mod worker;
 
 #[cfg(feature = "dst")]
-pub(crate) use shard::encode_shard_slice_id;
-pub(crate) use shard::PASSIVE_EP_BASE;
+pub(crate) use ids::encode_shard_slice_id;
+pub(crate) use ids::PASSIVE_EP_BASE;
 pub use memory_registry::LocalBufferInfo;
 pub use worker::{
     HandshakeDriver, QueuedHandshakeDriver, ShardedWorkerGuard, ThreadedHandshakeDriver,
@@ -20,14 +21,15 @@ use std::time::{Duration, Instant};
 /// Upper bound on queued unread control-plane notifications per engine.
 const MAX_INBOUND_NOTIFICATIONS: usize = 1024;
 
+use crate::backend::sharded_cq::adapt_backend_for_shards;
 use crate::backend::RdmaBackend;
 use crate::control::ControlPlane;
+use crate::engine::ids::{LocalBatchId, MAX_SHARDS};
 use crate::engine::memory_registry::MemoryRegistry;
-use crate::engine::shard::{
-    adapt_backend_for_shards, EngineShard, LocalBatchId, ShardContext, MAX_SHARDS,
-};
+use crate::engine::shard::{EngineShard, ShardContext};
 use crate::error::{InvariantViolation, MagnumError, Result};
 use crate::memory::MemorySpace;
+#[cfg(feature = "dst")]
 use crate::protocol::itf::ItfTrace;
 use crate::protocol::ProtocolConfig;
 use crate::segment::{BootstrapDesc, SegmentDesc, SegmentManager};
@@ -327,6 +329,7 @@ impl TransferEngine {
     }
 
     /// Enable ITF trace recording on all shards for offline Quint analysis.
+    #[cfg(feature = "dst")]
     pub fn enable_trace_recording(&self) {
         for shard in &self.shards {
             shard.enable_trace_recording();
@@ -334,11 +337,13 @@ impl TransferEngine {
     }
 
     /// Export recorded ITF trace from shard 0 (if recording was enabled).
+    #[cfg(feature = "dst")]
     pub fn take_itf_trace(&self) -> Option<ItfTrace> {
         self.take_shard_itf_trace(0)
     }
 
     /// Export recorded ITF trace from a specific shard.
+    #[cfg(feature = "dst")]
     pub fn take_shard_itf_trace(&self, shard_id: usize) -> Option<ItfTrace> {
         self.shards.get(shard_id)?.take_itf_trace()
     }

@@ -2,249 +2,24 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use crate::backend::{
-    BackendCapabilities, MemoryRegSpec, RdmaBackend, RdmaWorkCompletion, RdmaWr, RegisteredMr,
-    WcStatus,
-};
+use crate::backend::{RdmaBackend, RdmaWr, WcStatus};
 use crate::control::ControlPlane;
+use crate::engine::ids::{LocalBatchId, LocalEndpointId, LocalSliceId};
 use crate::engine::memory_registry::MemoryRegistry;
 use crate::engine::worker::HandshakeDriver;
 use crate::error::{InvariantViolation, MagnumError, Result};
 use crate::memory::MemorySpace;
+#[cfg(feature = "dst")]
 use crate::protocol::itf::{ItfTrace, TraceRecorder};
 use crate::protocol::{
     EndpointStatus, EngineAction, EngineEffect, ProtocolConfig, ProtocolMachine, StepOutcome,
 };
-use crate::segment::{BootstrapDesc, DeviceDesc, SegmentManager};
+use crate::segment::{BootstrapDesc, SegmentManager};
 use crate::topology::Topology;
 use crate::types::{
-    BatchId, Clock, EndpointId, MrHandle, NicId, Notification, OpCode, PostPath, RdmaParams,
-    ResourceCounts, SegmentId, SliceId, TaskStatus, TimestampNs, TransferRequest, LOCAL_SEGMENT_ID,
+    BatchId, Clock, EndpointId, Notification, OpCode, PostPath, RdmaParams, ResourceCounts,
+    SegmentId, SliceId, TaskStatus, TimestampNs, TransferRequest, LOCAL_SEGMENT_ID,
 };
-
-/// Bit layout for globally unique shard-tagged IDs (`BatchId`, backend `SliceId`, backend `EndpointId`).
-///
-/// - Bits `[0..48)`: shard-local monotonic ID (matching `ProtocolMachine` 1-to-1)
-/// - Bits `[48..60)`: owning `shard_id` (up to 4096 shards)
-/// - Bit `62`: reserved for passive responder endpoints created by the control-plane bootstrap handler
-pub(crate) const SHARD_SHIFT: u32 = 48;
-pub(crate) const LOCAL_ID_MASK: u64 = (1u64 << SHARD_SHIFT) - 1;
-pub(crate) const MAX_SHARDS: usize = 4096;
-pub(crate) const PASSIVE_EP_BASE: u64 = 1u64 << 62;
-
-#[inline]
-fn encode_sharded_raw(shard_id: usize, local_id: u64) -> u64 {
-    debug_assert!(shard_id < MAX_SHARDS);
-    debug_assert!(local_id <= LOCAL_ID_MASK);
-    ((shard_id as u64) << SHARD_SHIFT) | (local_id & LOCAL_ID_MASK)
-}
-
-#[cfg(feature = "dst")]
-#[inline]
-pub(crate) fn encode_shard_slice_id(shard_id: usize, local_slice_id: u64) -> SliceId {
-    SliceId(encode_sharded_raw(shard_id, local_slice_id))
-}
-
-#[inline]
-fn decode_sharded_raw(global_id: u64) -> (usize, u64) {
-    let shard_id = (global_id >> SHARD_SHIFT) as usize;
-    let local_id = global_id & LOCAL_ID_MASK;
-    (shard_id, local_id)
-}
-
-/// Compile-time distinct shard-local batch ID (cannot be confused with an external sharded [`BatchId`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LocalBatchId(BatchId);
-
-impl LocalBatchId {
-    #[inline]
-    pub fn decode(global: BatchId) -> (usize, Self) {
-        let (shard_id, raw) = decode_sharded_raw(global.0);
-        (shard_id, Self(BatchId(raw)))
-    }
-
-    #[inline]
-    fn encode(self, shard_id: usize) -> BatchId {
-        BatchId(encode_sharded_raw(shard_id, self.0 .0))
-    }
-
-    #[inline]
-    fn raw(self) -> BatchId {
-        self.0
-    }
-}
-
-/// Compile-time distinct shard-local endpoint ID (must be encoded before crossing into [`RdmaBackend`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LocalEndpointId(EndpointId);
-
-impl LocalEndpointId {
-    #[inline]
-    fn to_backend(self, shard_id: usize) -> EndpointId {
-        EndpointId(encode_sharded_raw(shard_id, self.0 .0))
-    }
-
-    #[inline]
-    fn raw(self) -> EndpointId {
-        self.0
-    }
-}
-
-/// Compile-time distinct shard-local slice ID (must be encoded/decoded at the [`RdmaBackend`] boundary).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LocalSliceId(SliceId);
-
-impl LocalSliceId {
-    #[inline]
-    fn to_backend(self, shard_id: usize) -> SliceId {
-        SliceId(encode_sharded_raw(shard_id, self.0 .0))
-    }
-
-    #[inline]
-    fn from_backend(global: SliceId) -> (usize, Self) {
-        let (shard_id, raw) = decode_sharded_raw(global.0);
-        (shard_id, Self(SliceId(raw)))
-    }
-
-    #[inline]
-    fn raw(self) -> SliceId {
-        self.0
-    }
-}
-
-/// Adapts an [`RdmaBackend`] without native per-shard CQs (`!capabilities().sharded_cq`)
-/// into a sharded-CQ backend by demultiplexing polled completions into per-shard inboxes.
-///
-/// Pulling this adaptation to the backend boundary keeps [`EngineShard`] genuinely
-/// shared-nothing (it never needs a reference to sibling shards).
-struct ShardedCqAdapter {
-    inner: Arc<dyn RdmaBackend>,
-    inboxes: Vec<Mutex<VecDeque<RdmaWorkCompletion>>>,
-}
-
-impl ShardedCqAdapter {
-    fn new(inner: Arc<dyn RdmaBackend>, num_shards: usize) -> Self {
-        let inboxes = (0..num_shards)
-            .map(|_| Mutex::new(VecDeque::new()))
-            .collect();
-        Self { inner, inboxes }
-    }
-}
-
-impl RdmaBackend for ShardedCqAdapter {
-    fn devices(&self) -> Vec<DeviceDesc> {
-        self.inner.devices()
-    }
-
-    fn capabilities(&self) -> BackendCapabilities {
-        let mut caps = self.inner.capabilities();
-        caps.sharded_cq = true;
-        caps
-    }
-
-    fn register_memory(&self, spec: &MemoryRegSpec) -> Result<RegisteredMr> {
-        self.inner.register_memory(spec)
-    }
-
-    fn unregister_memory(&self, handle: MrHandle) -> Result<()> {
-        self.inner.unregister_memory(handle)
-    }
-
-    fn create_endpoint_qps(
-        &self,
-        ep_id: EndpointId,
-        local_nic: NicId,
-        num_qps: usize,
-    ) -> Result<(Vec<u32>, u32)> {
-        self.inner.create_endpoint_qps(ep_id, local_nic, num_qps)
-    }
-
-    fn connect_endpoint_qps(
-        &self,
-        ep_id: EndpointId,
-        peer_segment: &str,
-        peer_nic: &str,
-        peer_qp_nums: &[u32],
-        peer_notify_qp: u32,
-    ) -> Result<()> {
-        self.inner
-            .connect_endpoint_qps(ep_id, peer_segment, peer_nic, peer_qp_nums, peer_notify_qp)
-    }
-
-    fn reset_endpoint_qps(&self, ep_id: EndpointId) -> Result<()> {
-        self.inner.reset_endpoint_qps(ep_id)
-    }
-
-    fn destroy_endpoint_qps(&self, ep_id: EndpointId) -> Result<()> {
-        self.inner.destroy_endpoint_qps(ep_id)
-    }
-
-    fn post_rdma(&self, wr: RdmaWr) -> Result<()> {
-        self.inner.post_rdma(wr)
-    }
-
-    fn poll_cq(
-        &self,
-        shard_id: Option<usize>,
-        max_entries: usize,
-    ) -> Result<Vec<RdmaWorkCompletion>> {
-        let Some(sid) = shard_id else {
-            return self.inner.poll_cq(None, max_entries);
-        };
-        let mut out = Vec::with_capacity(max_entries);
-        if let Some(inbox) = self.inboxes.get(sid) {
-            let mut q = inbox.lock().unwrap();
-            while out.len() < max_entries {
-                match q.pop_front() {
-                    Some(wc) => out.push(wc),
-                    None => break,
-                }
-            }
-        }
-        if out.len() >= max_entries {
-            return Ok(out);
-        }
-
-        let polled = match self.inner.poll_cq(None, max_entries) {
-            Ok(p) => p,
-            Err(err) => {
-                // Roll back already-dequeued completions to the front of `inboxes[sid]`
-                // so a transient `inner.poll_cq` error never drops valid WCs.
-                if !out.is_empty() {
-                    if let Some(inbox) = self.inboxes.get(sid) {
-                        let mut q = inbox.lock().unwrap();
-                        for wc in out.into_iter().rev() {
-                            q.push_front(wc);
-                        }
-                    }
-                }
-                return Err(err);
-            }
-        };
-        for wc in polled {
-            let (owner, _) = LocalSliceId::from_backend(wc.slice_id);
-            if owner == sid && out.len() < max_entries {
-                out.push(wc);
-            } else if let Some(inbox) = self.inboxes.get(owner) {
-                inbox.lock().unwrap().push_back(wc);
-            }
-        }
-        Ok(out)
-    }
-}
-
-/// Ensure the backend supports per-shard CQ polling (`poll_cq(Some(shard_id), ...)`),
-/// wrapping non-sharded backends in [`ShardedCqAdapter`].
-pub(crate) fn adapt_backend_for_shards(
-    backend: Arc<dyn RdmaBackend>,
-    num_shards: usize,
-) -> Arc<dyn RdmaBackend> {
-    if backend.capabilities().sharded_cq {
-        backend
-    } else {
-        Arc::new(ShardedCqAdapter::new(backend, num_shards))
-    }
-}
 
 /// Immutable runtime dependencies shared across all shards.
 pub(crate) struct ShardContext {
@@ -265,6 +40,7 @@ type HandshakeResult = (LocalEndpointId, Result<()>);
 struct ShardState {
     machine: ProtocolMachine,
     qp_rr: usize,
+    #[cfg(feature = "dst")]
     recorder: Option<TraceRecorder>,
 }
 
@@ -297,6 +73,7 @@ impl EngineShard {
             state: Mutex::new(ShardState {
                 machine,
                 qp_rr: 0,
+                #[cfg(feature = "dst")]
                 recorder: None,
             }),
             handshake_tx,
@@ -310,6 +87,7 @@ impl EngineShard {
         st.machine.load_peer_topology(seg_id, local, remote);
     }
 
+    #[cfg(feature = "dst")]
     pub fn enable_trace_recording(&self) {
         let mut st = self.state.lock().unwrap();
         let mut rec = TraceRecorder::new();
@@ -317,6 +95,7 @@ impl EngineShard {
         st.recorder = Some(rec);
     }
 
+    #[cfg(feature = "dst")]
     pub fn take_itf_trace(&self) -> Option<ItfTrace> {
         let mut st = self.state.lock().unwrap();
         st.recorder.take().map(TraceRecorder::into_itf)
@@ -336,9 +115,9 @@ impl EngineShard {
             sieve_waiting: m.sieve.waiting_len(),
             active_quota_bytes: m
                 .quota
-                .devices
+                .devices()
                 .values()
-                .map(|d| d.active_bytes.min(u64::MAX as u128) as u64)
+                .map(|d| d.active_bytes().min(u64::MAX as u128) as u64)
                 .fold(0u64, u64::saturating_add),
         }
     }
@@ -450,11 +229,33 @@ impl EngineShard {
     }
 
     fn apply_action(st: &mut ShardState, action: EngineAction) -> Result<StepOutcome> {
-        let outcome = st.machine.step(action.clone())?;
-        if let Some(rec) = st.recorder.as_mut() {
-            rec.record_step(&action, st.machine.state());
-        }
+        #[cfg(feature = "dst")]
+        let outcome = {
+            let outcome = st.machine.step(action.clone())?;
+            if let Some(rec) = st.recorder.as_mut() {
+                rec.record_step(&action, st.machine.state());
+            }
+            outcome
+        };
+        #[cfg(not(feature = "dst"))]
+        let outcome = st.machine.step(action)?;
         Ok(outcome)
+    }
+
+    /// Apply a protocol action under `self.state`, record it in any active ITF trace,
+    /// and automatically release the local buffer pin if the action terminated a slice.
+    ///
+    /// Pulling unpinning into this single chokepoint makes it structurally impossible
+    /// for any terminal-slice path to forget to unpin.
+    fn apply_and_commit(&self, action: EngineAction) -> Result<StepOutcome> {
+        let out = {
+            let mut st = self.state.lock().unwrap();
+            Self::apply_action(&mut st, action)?
+        };
+        if let Some((src_addr, len)) = out.terminated_slice {
+            self.ctx.registry.unpin_slice(src_addr, len);
+        }
+        Ok(out)
     }
 
     fn drain_handshakes(&self, now_ns: TimestampNs, first_err: &mut Option<MagnumError>) -> bool {
@@ -480,11 +281,7 @@ impl EngineShard {
                     now_ns,
                 },
             };
-            let outcome = {
-                let mut st = self.state.lock().unwrap();
-                Self::apply_action(&mut st, action)
-            };
-            match outcome {
+            match self.apply_and_commit(action) {
                 Ok(out) => {
                     if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
@@ -503,15 +300,8 @@ impl EngineShard {
         };
         let did_work = !timed_out.is_empty();
         for slice_id in timed_out {
-            let outcome = {
-                let mut st = self.state.lock().unwrap();
-                Self::apply_action(&mut st, EngineAction::TimeoutSlice { slice_id, now_ns })
-            };
-            match outcome {
+            match self.apply_and_commit(EngineAction::TimeoutSlice { slice_id, now_ns }) {
                 Ok(out) => {
-                    if let Some((src_addr, len)) = out.terminated_slice {
-                        self.ctx.registry.unpin_slice(src_addr, len);
-                    }
                     if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
                     }
@@ -588,15 +378,8 @@ impl EngineShard {
                 }
             };
 
-            let outcome = {
-                let mut st = self.state.lock().unwrap();
-                Self::apply_action(&mut st, action)
-            };
-            match outcome {
+            match self.apply_and_commit(action) {
                 Ok(out) => {
-                    if let Some((src_addr, len)) = out.terminated_slice {
-                        self.ctx.registry.unpin_slice(src_addr, len);
-                    }
                     if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
                     }
@@ -699,11 +482,7 @@ impl EngineShard {
         };
         did_work |= !reclaimable.is_empty();
         for ep_id in reclaimable {
-            let outcome = {
-                let mut st = self.state.lock().unwrap();
-                Self::apply_action(&mut st, EngineAction::ReclaimEndpoint { ep_id })
-            };
-            match outcome {
+            match self.apply_and_commit(EngineAction::ReclaimEndpoint { ep_id }) {
                 Ok(out) => {
                     if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
@@ -846,24 +625,14 @@ impl EngineShard {
 
     fn fail_unposted_slice(&self, slice_id: SliceId) {
         let now_ns = self.ctx.clock.now_ns();
-        let (terminated_slice, effects) = {
-            let mut st = self.state.lock().unwrap();
-            match Self::apply_action(
-                &mut st,
-                EngineAction::CompleteSliceErr {
-                    slice_id,
-                    is_flush: false,
-                    now_ns,
-                },
-            ) {
-                Ok(out) => (out.terminated_slice, out.effects),
-                Err(_) => return,
-            }
+        let Ok(out) = self.apply_and_commit(EngineAction::CompleteSliceErr {
+            slice_id,
+            is_flush: false,
+            now_ns,
+        }) else {
+            return;
         };
-        if let Some((addr, len)) = terminated_slice {
-            self.ctx.registry.unpin_slice(addr, len);
-        }
-        for eff in effects {
+        for eff in out.effects {
             if let EngineEffect::ResetEndpointQps { ep_id } = eff {
                 let _ = self
                     .ctx
@@ -1060,29 +829,6 @@ impl EngineShard {
             // Non-blocking backpressure: report immediate failure so EndpointConnectFailed
             // cleans up the endpoint on the next poll without stalling `poll_work`.
             let _ = tx_err.send((local_ep_id, Err(err)));
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shard_id_bit_packing_is_bijective_and_disjoint_from_passive_endpoints() {
-        let shard_edges = [0usize, 1, 7, 255, MAX_SHARDS - 1];
-        let local_edges = [0u64, 1, 42, 0xFFFF_FFFF, LOCAL_ID_MASK];
-
-        for &shard in &shard_edges {
-            for &local in &local_edges {
-                let encoded = encode_sharded_raw(shard, local);
-                let (dec_shard, dec_local) = decode_sharded_raw(encoded);
-                assert_eq!((dec_shard, dec_local), (shard, local));
-                assert!(
-                    encoded < PASSIVE_EP_BASE,
-                    "encoded initiator ID {encoded:#x} must never collide with PASSIVE_EP_BASE ({PASSIVE_EP_BASE:#x})"
-                );
-            }
         }
     }
 }

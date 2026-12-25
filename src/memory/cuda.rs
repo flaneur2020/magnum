@@ -286,6 +286,33 @@ impl CudaMemorySpace {
             dst_dev,
         })
     }
+
+    fn memcpy_htod(&self, device_id: usize, dst: CuDevicePtr, src: *const c_void, len: usize) -> Result<()> {
+        self.set_device_ctx(device_id)?;
+        let rc = unsafe { (self.loader.cu_memcpy_htod)(dst, src, len) };
+        if rc != CUDA_SUCCESS {
+            return Err(MagnumError::Transport(format!("cuMemcpyHtoD_v2 failed: {rc}")));
+        }
+        Ok(())
+    }
+
+    fn memcpy_dtoh(&self, device_id: usize, dst: *mut c_void, src: CuDevicePtr, len: usize) -> Result<()> {
+        self.set_device_ctx(device_id)?;
+        let rc = unsafe { (self.loader.cu_memcpy_dtoh)(dst, src, len) };
+        if rc != CUDA_SUCCESS {
+            return Err(MagnumError::Transport(format!("cuMemcpyDtoH_v2 failed: {rc}")));
+        }
+        Ok(())
+    }
+
+    fn memcpy_dtod(&self, device_id: usize, dst: CuDevicePtr, src: CuDevicePtr, len: usize) -> Result<()> {
+        self.set_device_ctx(device_id)?;
+        let rc = unsafe { (self.loader.cu_memcpy_dtod)(dst, src, len) };
+        if rc != CUDA_SUCCESS {
+            return Err(MagnumError::Transport(format!("cuMemcpyDtoD_v2 failed: {rc}")));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for CudaMemorySpace {
@@ -364,16 +391,7 @@ impl MemorySpace for CudaMemorySpace {
                 return Ok(());
             }
             if let CudaOrHostAlloc::Cuda { device_id, .. } = entry {
-                self.set_device_ctx(*device_id)?;
-                let rc = unsafe {
-                    (self.loader.cu_memcpy_htod)(target, data.as_ptr() as *const c_void, len)
-                };
-                if rc != CUDA_SUCCESS {
-                    return Err(MagnumError::Transport(format!(
-                        "cuMemcpyHtoD_v2 failed: {rc}"
-                    )));
-                }
-                return Ok(());
+                return self.memcpy_htod(*device_id, target, data.as_ptr() as *const c_void, len);
             }
         }
 
@@ -392,16 +410,7 @@ impl MemorySpace for CudaMemorySpace {
                 Ok(())
             }
             CudaOrHostAlloc::Cuda { device_id, .. } => {
-                self.set_device_ctx(*device_id)?;
-                let rc = unsafe {
-                    (self.loader.cu_memcpy_htod)(target, data.as_ptr() as *const c_void, len)
-                };
-                if rc != CUDA_SUCCESS {
-                    return Err(MagnumError::Transport(format!(
-                        "cuMemcpyHtoD_v2 failed: {rc}"
-                    )));
-                }
-                Ok(())
+                self.memcpy_htod(*device_id, target, data.as_ptr() as *const c_void, len)
             }
         }
     }
@@ -431,16 +440,8 @@ impl MemorySpace for CudaMemorySpace {
             }
             CudaOrHostAlloc::Cuda { device_id, .. } => {
                 // Keep `allocs` read-locked across `cuMemcpyDtoH_v2` to prevent concurrent `free()` UAF.
-                self.set_device_ctx(*device_id)?;
                 let mut out = vec![0u8; len];
-                let rc = unsafe {
-                    (self.loader.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, target, len)
-                };
-                if rc != CUDA_SUCCESS {
-                    return Err(MagnumError::Transport(format!(
-                        "cuMemcpyDtoH_v2 failed: {rc}"
-                    )));
-                }
+                self.memcpy_dtoh(*device_id, out.as_mut_ptr() as *mut c_void, target, len)?;
                 Ok(out)
             }
         }
@@ -461,61 +462,24 @@ impl MemorySpace for CudaMemorySpace {
 
             match (pinned.src_dev, pinned.dst_dev) {
                 (None, Some(dev)) => {
-                    self.set_device_ctx(dev)?;
-                    let rc = unsafe {
-                        (self.loader.cu_memcpy_htod)(dst_addr, src_addr as *const c_void, len)
-                    };
-                    if rc != CUDA_SUCCESS {
-                        return Err(MagnumError::Transport(format!(
-                            "cuMemcpyHtoD_v2 failed: {rc}"
-                        )));
-                    }
-                    return Ok(());
+                    return self.memcpy_htod(dev, dst_addr, src_addr as *const c_void, len);
                 }
                 (Some(src_dev), Some(dst_dev)) => {
                     let overlaps = src_addr < dst_addr.saturating_add(len_u64)
                         && dst_addr < src_addr.saturating_add(len_u64);
                     if src_dev == dst_dev && !overlaps {
-                        self.set_device_ctx(src_dev)?;
-                        let rc =
-                            unsafe { (self.loader.cu_memcpy_dtod)(dst_addr, src_addr, len) };
-                        if rc != CUDA_SUCCESS {
-                            return Err(MagnumError::Transport(format!(
-                                "cuMemcpyDtoD_v2 failed: {rc}"
-                            )));
-                        }
-                        return Ok(());
+                        return self.memcpy_dtod(src_dev, dst_addr, src_addr, len);
                     }
                     // Cross-device or overlapping same-device D2D copy: stage via host bounce
                     // buffer to guarantee exact `memmove` and cross-context semantics.
                     let mut bounce = vec![0u8; len];
-                    self.set_device_ctx(src_dev)?;
-                    let rc1 = unsafe {
-                        (self.loader.cu_memcpy_dtoh)(
-                            bounce.as_mut_ptr() as *mut c_void,
-                            src_addr,
-                            len,
-                        )
-                    };
-                    if rc1 != CUDA_SUCCESS {
-                        return Err(MagnumError::Transport(format!(
-                            "D2D bounce D2H stage failed: {rc1}"
-                        )));
-                    }
-                    self.set_device_ctx(dst_dev)?;
-                    let rc2 = unsafe {
-                        (self.loader.cu_memcpy_htod)(
-                            dst_addr,
-                            bounce.as_ptr() as *const c_void,
-                            len,
-                        )
-                    };
-                    if rc2 != CUDA_SUCCESS {
-                        return Err(MagnumError::Transport(format!(
-                            "D2D bounce H2D stage failed: {rc2}"
-                        )));
-                    }
-                    return Ok(());
+                    self.memcpy_dtoh(src_dev, bounce.as_mut_ptr() as *mut c_void, src_addr, len)?;
+                    return self.memcpy_htod(
+                        dst_dev,
+                        dst_addr,
+                        bounce.as_ptr() as *const c_void,
+                        len,
+                    );
                 }
                 (Some(_), None) | (None, None) => {
                     // Upgrade from read lock to exclusive write lock before mutating host memory
@@ -563,20 +527,12 @@ impl MemorySpace for CudaMemorySpace {
                         }
                         Ok(None) => unreachable!(),
                         Err(src_dev) => {
-                            self.set_device_ctx(src_dev)?;
-                            let rc = unsafe {
-                                (self.loader.cu_memcpy_dtoh)(
-                                    buf[dst_off..dst_off + len].as_mut_ptr() as *mut c_void,
-                                    src_addr,
-                                    len,
-                                )
-                            };
-                            if rc != CUDA_SUCCESS {
-                                return Err(MagnumError::Transport(format!(
-                                    "cuMemcpyDtoH_v2 failed: {rc}"
-                                )));
-                            }
-                            return Ok(());
+                            return self.memcpy_dtoh(
+                                src_dev,
+                                buf[dst_off..dst_off + len].as_mut_ptr() as *mut c_void,
+                                src_addr,
+                                len,
+                            );
                         }
                     }
                 }

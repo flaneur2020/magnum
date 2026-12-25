@@ -205,13 +205,13 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
 
         let rr = st
             .rails_for(seg_id)
-            .and_then(|rm| rm.rail_states.get(&(l_nic, r_nic)));
+            .and_then(|rm| rm.rail_states().get(&(l_nic, r_nic)));
         match rr {
             Some(r) => {
-                assert_eq!(r.error_count, q_err, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) error_count");
-                assert_eq!(r.cooldown_ns, q_cd, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) cooldown_ns");
-                assert_eq!(r.paused, q_paused, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) paused");
-                assert_eq!(r.resume_at_ns, q_resume, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) resume_at_ns");
+                assert_eq!(r.error_count(), q_err, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) error_count");
+                assert_eq!(r.cooldown_ns(), q_cd, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) cooldown_ns");
+                assert_eq!(r.paused(), q_paused, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) paused");
+                assert_eq!(r.resume_at_ns(), q_resume, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) resume_at_ns");
             }
             None => {
                 assert_eq!(q_err, 0, "step {step_idx}: missing rail ({seg_id:?},{l_nic:?},{r_nic:?}) has nonzero quint error_count");
@@ -910,24 +910,24 @@ fn quint_rail_circuit_breaker_itf_traces_conform_to_rust() {
             for pair in itf_as_map(&qstate["rails"]).unwrap() {
                 let r_nic = NicId(itf_as_usize(&pair[0]).unwrap());
                 let qr = &pair[1];
-                let rr = rm.rail_states.get(&(NicId(0), r_nic)).unwrap();
+                let rr = rm.rail_states().get(&(NicId(0), r_nic)).unwrap();
                 assert_eq!(
-                    rr.error_count as u64,
+                    rr.error_count() as u64,
                     itf_as_u64(&qr["error_count"]).unwrap(),
                     "trace {seq} step {step_idx} ({kind}) rail {r_nic:?}: error_count"
                 );
                 assert_eq!(
-                    rr.cooldown_ns,
+                    rr.cooldown_ns(),
                     itf_as_u64(&qr["cooldown_ns"]).unwrap(),
                     "trace {seq} step {step_idx} ({kind}) rail {r_nic:?}: cooldown_ns"
                 );
                 assert_eq!(
-                    rr.paused,
+                    rr.paused(),
                     qr["paused"].as_bool().unwrap(),
                     "trace {seq} step {step_idx} ({kind}) rail {r_nic:?}: paused"
                 );
                 assert_eq!(
-                    rr.resume_at_ns,
+                    rr.resume_at_ns(),
                     itf_as_u64(&qr["resume_at_ns"]).unwrap(),
                     "trace {seq} step {step_idx} ({kind}) rail {r_nic:?}: resume_at_ns"
                 );
@@ -1323,16 +1323,16 @@ fn quint_quota_scheduler_itf_traces_conform_to_rust() {
 
             let q_devs = itf_as_map(&qstate["devices"]).unwrap();
             assert_eq!(
-                quota.devices.len(),
+                quota.devices().len(),
                 q_devs.len(),
                 "trace {seq} step {step_idx} ({kind}): device table size mismatch"
             );
             for pair in q_devs {
                 let nic = NicId(itf_as_u64(&pair[0]).unwrap() as usize);
                 let q_active = itf_as_u64(&pair[1]["active_bytes"]).unwrap();
-                let r_dev = quota.devices.get(&nic).expect("nic must exist in Rust quota");
+                let r_dev = quota.devices().get(&nic).expect("nic must exist in Rust quota");
                 assert_eq!(
-                    r_dev.active_bytes, q_active as u128,
+                    r_dev.active_bytes(), q_active as u128,
                     "trace {seq} step {step_idx} ({kind}): active_bytes mismatch on {nic:?}"
                 );
                 let pred = quota.predict_time_sec(nic, 100).unwrap();
@@ -1757,6 +1757,136 @@ fn quint_queued_timeout_itf_traces_conform_to_rust() {
                 q_inflight,
                 "trace {seq} step {step_idx} ({kind}): inflight count mismatch"
             );
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+#[test]
+fn quint_sharded_cq_itf_traces_conform_to_rust() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use magnum::backend::sharded_cq::ShardedCqAdapter;
+    use magnum::backend::{
+        BackendCapabilities, MemoryRegSpec, RdmaBackend, RdmaWorkCompletion, RdmaWr, RegisteredMr,
+        WcStatus,
+    };
+    use magnum::error::MagnumError;
+    use magnum::segment::DeviceDesc;
+    use magnum::types::MrHandle;
+
+    struct MockSharedCqBackend {
+        hw_cq: Mutex<VecDeque<RdmaWorkCompletion>>,
+        fail_next_poll: Mutex<bool>,
+    }
+
+    impl RdmaBackend for MockSharedCqBackend {
+        fn devices(&self) -> Vec<DeviceDesc> {
+            Vec::new()
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities::default()
+        }
+        fn register_memory(&self, _: &MemoryRegSpec) -> magnum::Result<RegisteredMr> {
+            unreachable!()
+        }
+        fn unregister_memory(&self, _: MrHandle) -> magnum::Result<()> {
+            unreachable!()
+        }
+        fn create_endpoint_qps(&self, _: EndpointId, _: NicId, _: usize) -> magnum::Result<(Vec<u32>, u32)> {
+            unreachable!()
+        }
+        fn connect_endpoint_qps(&self, _: EndpointId, _: &str, _: &str, _: &[u32], _: u32) -> magnum::Result<()> {
+            unreachable!()
+        }
+        fn reset_endpoint_qps(&self, _: EndpointId) -> magnum::Result<()> {
+            unreachable!()
+        }
+        fn destroy_endpoint_qps(&self, _: EndpointId) -> magnum::Result<()> {
+            unreachable!()
+        }
+        fn post_rdma(&self, _: RdmaWr) -> magnum::Result<()> {
+            unreachable!()
+        }
+        fn poll_cq(
+            &self,
+            _shard_id: Option<usize>,
+            max_entries: usize,
+        ) -> magnum::Result<Vec<RdmaWorkCompletion>> {
+            let mut fail = self.fail_next_poll.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return Err(MagnumError::Transport("injected poll_cq failure".into()));
+            }
+            let mut q = self.hw_cq.lock().unwrap();
+            let count = max_entries.min(q.len());
+            Ok((0..count).filter_map(|_| q.pop_front()).collect())
+        }
+    }
+
+    let Some((_tmp, traces)) = run_quint_spec_traces("sharded_cq.qnt", "sharded_cq", 4, 25) else {
+        return;
+    };
+
+    let mut replayed = 0usize;
+    for (seq, trace) in traces.iter().enumerate() {
+        let mock = Arc::new(MockSharedCqBackend {
+            hw_cq: Mutex::new(VecDeque::new()),
+            fail_next_poll: Mutex::new(false),
+        });
+        let adapter = ShardedCqAdapter::new(mock.clone(), 2);
+        let mut delivered: [BTreeSet<u64>; 2] = [BTreeSet::new(), BTreeSet::new()];
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap() as usize;
+            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+
+            match kind {
+                "Init" => {}
+                "PushHwWc" => {
+                    let encoded = SliceId(((a1 as u64) << 48) | a2);
+                    mock.hw_cq.lock().unwrap().push_back(RdmaWorkCompletion {
+                        slice_id: encoded,
+                        status: WcStatus::Success,
+                    });
+                }
+                "PollShardOk" => {
+                    let wcs = adapter.poll_cq(Some(a1), a2 as usize).unwrap();
+                    for wc in wcs {
+                        let owner = (wc.slice_id.0 >> 48) as usize;
+                        let local_id = wc.slice_id.0 & ((1u64 << 48) - 1);
+                        assert_eq!(owner, a1, "trace {seq} step {step_idx}: misrouted WC");
+                        assert!(
+                            delivered[a1].insert(local_id),
+                            "trace {seq} step {step_idx}: duplicate WC {local_id}"
+                        );
+                    }
+                }
+                "PollShardInnerErr" => {
+                    *mock.fail_next_poll.lock().unwrap() = true;
+                    // Only triggers error if inbox has < max_entries; use max_entries=64 to guarantee inner poll.
+                    assert!(adapter.poll_cq(Some(a1), 64).is_err());
+                }
+                other => panic!("unknown sharded_cq action: {other}"),
+            }
+
+            let q_deliv = itf_as_map(&qstate["delivered"]).unwrap();
+            for pair in q_deliv {
+                let s = itf_as_usize(&pair[0]).unwrap();
+                let q_set: BTreeSet<u64> = itf_as_set(&pair[1])
+                    .unwrap()
+                    .iter()
+                    .map(|v| itf_as_u64(v).unwrap())
+                    .collect();
+                assert_eq!(
+                    delivered[s], q_set,
+                    "trace {seq} step {step_idx} ({kind}): shard {s} delivered set mismatch"
+                );
+            }
         }
         replayed += 1;
     }

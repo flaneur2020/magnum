@@ -8,18 +8,38 @@ use crate::types::{NicId, TimestampNs};
 /// Per-(local_nic, remote_nic) rail health state with exponential backoff cooldown.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RailState {
-    pub error_count: u32,
-    pub cooldown_ns: TimestampNs,
-    pub last_error_ns: TimestampNs,
-    pub paused: bool,
-    pub paused_at_ns: TimestampNs,
-    pub resume_at_ns: TimestampNs,
+    error_count: u32,
+    cooldown_ns: TimestampNs,
+    last_error_ns: TimestampNs,
+    paused: bool,
+    paused_at_ns: TimestampNs,
+    resume_at_ns: TimestampNs,
 }
 
 impl RailState {
     #[inline]
     fn cooldown_elapsed(&self, now_ns: TimestampNs) -> bool {
         now_ns.saturating_sub(self.paused_at_ns) >= self.cooldown_ns
+    }
+
+    pub fn error_count(&self) -> u32 {
+        self.error_count
+    }
+
+    pub fn cooldown_ns(&self) -> TimestampNs {
+        self.cooldown_ns
+    }
+
+    pub fn last_error_ns(&self) -> TimestampNs {
+        self.last_error_ns
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn resume_at_ns(&self) -> TimestampNs {
+        self.resume_at_ns
     }
 }
 
@@ -30,13 +50,13 @@ impl RailState {
 /// verifiable against the Quint specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RailMonitor {
-    pub error_threshold: u32,
-    pub error_window_ns: TimestampNs,
-    pub base_cooldown_ns: TimestampNs,
-    pub max_cooldown_ns: TimestampNs,
-    pub rail_states: BTreeMap<(NicId, NicId), RailState>,
+    error_threshold: u32,
+    error_window_ns: TimestampNs,
+    base_cooldown_ns: TimestampNs,
+    max_cooldown_ns: TimestampNs,
+    rail_states: BTreeMap<(NicId, NicId), RailState>,
     /// Preferred direct rail: `local_nic -> remote_nic`.
-    pub direct_rails: BTreeMap<NicId, NicId>,
+    direct_rails: BTreeMap<NicId, NicId>,
 }
 
 impl RailMonitor {
@@ -46,6 +66,7 @@ impl RailMonitor {
         base_cooldown_ns: TimestampNs,
         max_cooldown_ns: TimestampNs,
     ) -> Self {
+        let base_cooldown_ns = base_cooldown_ns.max(1);
         Self {
             error_threshold: error_threshold.max(1),
             error_window_ns,
@@ -54,6 +75,14 @@ impl RailMonitor {
             rail_states: BTreeMap::new(),
             direct_rails: BTreeMap::new(),
         }
+    }
+
+    pub fn rail_states(&self) -> &BTreeMap<(NicId, NicId), RailState> {
+        &self.rail_states
+    }
+
+    pub fn direct_rails(&self) -> &BTreeMap<NicId, NicId> {
+        &self.direct_rails
     }
 
     /// Initialize default full-mesh rail states and NUMA-aligned direct rails
