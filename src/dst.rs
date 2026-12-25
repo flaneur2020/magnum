@@ -129,6 +129,8 @@ struct DstNode {
     remote_slots: Vec<u64>,
     /// Idle dynamically allocated/freed buffers exercised during chaos memory churn.
     dynamic_bufs: Vec<u64>,
+    /// Recently delivered real `(shard_id, slice_id)` pairs eligible for duplicate-WC replay.
+    delivered_slices: Vec<(usize, crate::types::SliceId)>,
 }
 
 struct TrackedBatch {
@@ -262,6 +264,7 @@ impl SimWorld {
                 local_slots,
                 remote_slots,
                 dynamic_bufs: Vec::new(),
+                delivered_slices: Vec::new(),
             });
         }
 
@@ -399,18 +402,32 @@ impl SimWorld {
                     } else {
                         None
                     };
-                    if self.nodes[i].backend.deliver_deferred_wr(pick, inject)? {
+                    if let Some((shard_id, slice_id, succeeded)) =
+                        self.nodes[i].backend.deliver_deferred_wr_info(pick, inject)?
+                    {
                         summary.wqes_delivered += 1;
+                        // Only record genuine `WcStatus::Success` deliveries for duplicate-WC replay
+                        // so we never forge a `Success` for a slice that was retried and is still Inflight.
+                        if succeeded {
+                            self.nodes[i].delivered_slices.push((shard_id, slice_id));
+                        }
                     }
                 }
             }
 
-            // Adversarial check: inject a spurious/stale WC for a non-inflight slice ID
-            // and verify EngineShard rejects it without corrupting quota, pins, or memory.
+            // Adversarial check: replay either a real already-delivered `(shard_id, slice_id)`
+            // or a nonexistent slice ID to verify EngineShard never double-unpins or corrupts state.
             if self.rng.gen_percent(15) && summary.wqes_delivered > 0 {
                 let n = self.rng.gen_range(self.nodes.len());
-                let shard_id = self.rng.gen_range(self.nodes[n].engine.num_shards());
-                let bogus_slice = crate::engine::encode_shard_slice_id(shard_id, 0x00FF_FFFF);
+                let (shard_id, dup_slice) = if !self.nodes[n].delivered_slices.is_empty()
+                    && self.rng.gen_percent(60)
+                {
+                    let idx = self.rng.gen_range(self.nodes[n].delivered_slices.len());
+                    self.nodes[n].delivered_slices[idx]
+                } else {
+                    let s = self.rng.gen_range(self.nodes[n].engine.num_shards());
+                    (s, crate::engine::encode_shard_slice_id(s, 0x00FF_FFFF))
+                };
                 let status = if self.rng.gen_percent(50) {
                     WcStatus::Success
                 } else {
@@ -419,7 +436,7 @@ impl SimWorld {
                 self.nodes[n].backend.inject_spurious_wc(
                     shard_id,
                     RdmaWorkCompletion {
-                        slice_id: bogus_slice,
+                        slice_id: dup_slice,
                         status,
                     },
                 );

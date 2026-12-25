@@ -239,10 +239,31 @@ fn fuzz_untrusted_protobuf_conversions_never_panic() {
         };
 
         let seg = SegmentDesc::from(seg_msg);
-        // Querying `find_buffer` on untrusted/unsorted/overflowing buffers must never panic
-        let _ = seg.find_buffer(0, 0);
-        let _ = seg.find_buffer(u64::MAX, 1);
-        let _ = seg.find_buffer(rng.next_u64(), rng.next_u64() % 1024);
+        // Post-deserialization structural invariant: buffers MUST be sorted by `addr`
+        // so O(log N) binary search in `find_buffer` holds even for untrusted wire inputs.
+        assert!(
+            seg.memory.buffers.windows(2).all(|w| w[0].addr <= w[1].addr),
+            "deserialized SegmentDesc buffers are not sorted by addr!"
+        );
+
+        // Verify `find_buffer` matches an O(N) linear oracle across edge & random queries
+        let queries = [
+            (0u64, 0u64),
+            (u64::MAX, 1),
+            (rng.next_u64(), rng.next_u64() % 1024),
+        ];
+        for (q_addr, q_len) in queries {
+            let actual = seg.find_buffer(q_addr, q_len);
+            let linear_hit = seg
+                .memory
+                .buffers
+                .iter()
+                .any(|b| b.contains_range(q_addr, q_len));
+            assert_eq!(actual.is_some(), linear_hit);
+            if let Some(b) = actual {
+                assert!(b.contains_range(q_addr, q_len));
+            }
+        }
 
         let bs_msg = pb::BootstrapDescMsg {
             local_segment_name: String::new(),

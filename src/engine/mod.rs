@@ -11,6 +11,7 @@ pub use worker::{
     WorkerErrorHandler,
 };
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -195,8 +196,18 @@ impl TransferEngine {
         let backend_for_bs = Arc::clone(&self.ctx.backend);
         let seg_name_for_bs = self.ctx.segment_name.clone();
         let num_qps = self.ctx.params.endpoint.qp_mul_factor.max(1);
+        let max_passive_eps = self
+            .ctx
+            .params
+            .endpoint
+            .endpoint_store_cap
+            .max(1)
+            .saturating_mul(self.shards.len().max(1));
         let topo_for_bs = self.ctx.topology.clone();
         let next_passive_ep = Arc::new(AtomicU64::new(PASSIVE_EP_BASE));
+        type PassiveEpKey = (String, String, String);
+        let passive_eps: Arc<Mutex<BTreeMap<PassiveEpKey, EndpointId>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
 
         self.ctx
             .control
@@ -207,13 +218,45 @@ impl TransferEngine {
                 let passive_ep_id = EndpointId(next_passive_ep.fetch_add(1, Ordering::SeqCst));
                 let (qp_nums, notify_qp_num) =
                     backend_for_bs.create_endpoint_qps(passive_ep_id, local_nic, num_qps)?;
-                backend_for_bs.connect_endpoint_qps(
+                if let Err(err) = backend_for_bs.connect_endpoint_qps(
                     passive_ep_id,
                     &req.local_segment_name,
                     &req.local_nic_name,
                     &req.qp_nums,
                     req.notify_qp_num,
-                )?;
+                ) {
+                    // Roll back created QPs immediately so failed handshakes never leak backend QPs.
+                    let _ = backend_for_bs.destroy_endpoint_qps(passive_ep_id);
+                    return Err(err);
+                }
+
+                // Bound passive responder QPs: destroy any superseded or evicted entry for this peer path.
+                let key = (
+                    req.local_segment_name.clone(),
+                    req.local_nic_name.clone(),
+                    req.peer_nic_name.clone(),
+                );
+                let mut to_destroy = Vec::new();
+                {
+                    let mut map = passive_eps.lock().unwrap();
+                    if let Some(old_ep) = map.insert(key, passive_ep_id) {
+                        to_destroy.push(old_ep);
+                    }
+                    while map.len() > max_passive_eps {
+                        if let Some((oldest_key, _)) = map.iter().next() {
+                            let k = oldest_key.clone();
+                            if let Some(evicted_ep) = map.remove(&k) {
+                                to_destroy.push(evicted_ep);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                for old_ep in to_destroy {
+                    let _ = backend_for_bs.destroy_endpoint_qps(old_ep);
+                }
+
                 Ok(BootstrapDesc {
                     local_segment_name: seg_name_for_bs.clone(),
                     local_nic_name: req.peer_nic_name,
@@ -299,10 +342,19 @@ impl TransferEngine {
         self.shards.get(shard_id)?.take_itf_trace()
     }
 
-    /// Verify all formal protocol safety invariants across every shard.
+    /// Verify all formal protocol safety invariants across every shard,
+    /// plus global buffer-pin conservation (`total_active_pins == non-terminal slices`).
     pub fn check_invariants(&self) -> std::result::Result<(), InvariantViolation> {
+        let mut expected_pins = 0usize;
         for shard in &self.shards {
             shard.check_invariants()?;
+            expected_pins += shard.active_nonzero_slice_count();
+        }
+        let actual_pins = self.ctx.registry.total_active_pins();
+        if actual_pins != expected_pins {
+            return Err(InvariantViolation(format!(
+                "buffer pin conservation violated: registry.total_active_pins={actual_pins} != non-terminal nonzero slices={expected_pins}"
+            )));
         }
         Ok(())
     }

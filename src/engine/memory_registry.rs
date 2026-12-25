@@ -411,6 +411,17 @@ impl MemoryRegistry {
         }
     }
 
+    /// Total active-transfer pin count across all currently registered local buffers.
+    pub fn total_active_pins(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .registered
+            .values()
+            .map(|m| m.active_pins)
+            .sum()
+    }
+
     /// O(log N) lookup mapping a local GPU `[addr, addr + length)` range to its
     /// companion host staging buffer address, if the buffer is using host staging.
     fn staging_addr_for(&self, addr: u64, length: u64) -> Option<u64> {

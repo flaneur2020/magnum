@@ -544,7 +544,7 @@ fn quint_memory_registry_itf_traces_conform_to_rust() {
             let a3 = itf_as_u64(&act["arg3"]).unwrap();
 
             match kind {
-                "Init" | "BeginUnregister" => {}
+                "Init" | "BeginUnregister" | "PinBuffer" | "UnpinBuffer" => {}
                 "AllocateDirectOk" => {
                     let addr = engine
                         .allocate_local_memory(

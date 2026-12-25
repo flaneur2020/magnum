@@ -46,6 +46,7 @@ module memory_registry {
   var backing_mem: Set[Addr]
   var hca_mrs: MrHandle -> Addr
   var reg_state: Addr -> RegEntry
+  var pins: Addr -> int
   var published: Set[Addr]
   var last_action: ActionTag
 
@@ -54,6 +55,7 @@ module memory_registry {
     backing_mem' = Set(),
     hca_mrs' = Map(),
     reg_state' = Map(),
+    pins' = USER_ADDRS.mapBy(_ => 0),
     published' = Set(),
     last_action' = { kind: "Init", arg1: 0, arg2: 0, arg3: 0 },
   }
@@ -73,6 +75,7 @@ module memory_registry {
       backing_mem' = backing_mem.union(Set(a)),
       hca_mrs' = hca_mrs.put(h, a),
       reg_state' = reg_state.put(a, { handle: h, staged: false, status: RActive }),
+      pins' = pins,
       published' = published.union(Set(a)),
       last_action' = { kind: "AllocateDirectOk", arg1: a, arg2: 0, arg3: 0 },
     }
@@ -88,6 +91,7 @@ module memory_registry {
     backing_mem' = backing_mem,
     hca_mrs' = hca_mrs,
     reg_state' = reg_state,
+    pins' = pins,
     published' = published,
     last_action' = { kind: "AllocateDirectRollback", arg1: a, arg2: 0, arg3: 0 },
   }
@@ -105,6 +109,7 @@ module memory_registry {
       backing_mem' = backing_mem.union(Set(a, stg)),
       hca_mrs' = hca_mrs.put(h, stg),
       reg_state' = reg_state.put(a, { handle: h, staged: true, status: RActive }),
+      pins' = pins,
       published' = published.union(Set(a)),
       last_action' = { kind: "AllocateStagedOk", arg1: a, arg2: 0, arg3: 0 },
     }
@@ -120,13 +125,42 @@ module memory_registry {
     backing_mem' = backing_mem,
     hca_mrs' = hca_mrs,
     reg_state' = reg_state,
+    pins' = pins,
     published' = published,
     last_action' = { kind: "AllocateStagedRollback", arg1: a, arg2: 0, arg3: 0 },
   }
 
-  // Phase 1 of unregister: atomically claim `RUnregistering` so concurrent unregisters get `Busy`.
+  // Active transfer slice pins a registered buffer (blocks unregister/free until terminal).
+  action pinBuffer(a: Addr): bool = all {
+    reg_state.keys().contains(a),
+    reg_state.get(a).status == RActive,
+    pins.get(a) < 2,
+    next_mr' = next_mr,
+    backing_mem' = backing_mem,
+    hca_mrs' = hca_mrs,
+    reg_state' = reg_state,
+    pins' = pins.put(a, pins.get(a) + 1),
+    published' = published,
+    last_action' = { kind: "PinBuffer", arg1: a, arg2: 0, arg3: 0 },
+  }
+
+  // Terminal slice releases its pin on buffer `a`.
+  action unpinBuffer(a: Addr): bool = all {
+    USER_ADDRS.contains(a),
+    pins.get(a) > 0,
+    next_mr' = next_mr,
+    backing_mem' = backing_mem,
+    hca_mrs' = hca_mrs,
+    reg_state' = reg_state,
+    pins' = pins.put(a, pins.get(a) - 1),
+    published' = published,
+    last_action' = { kind: "UnpinBuffer", arg1: a, arg2: 0, arg3: 0 },
+  }
+
+  // Phase 1 of unregister: atomically claim `RUnregistering` only when `pins == 0`.
   action beginUnregister(a: Addr): bool = all {
     reg_state.keys().contains(a),
+    pins.get(a) == 0,
     val entry = reg_state.get(a)
     all {
       entry.status == RActive,
@@ -134,6 +168,7 @@ module memory_registry {
       backing_mem' = backing_mem,
       hca_mrs' = hca_mrs,
       reg_state' = reg_state.put(a, { ...entry, status: RUnregistering }),
+      pins' = pins,
       published' = published,
       last_action' = { kind: "BeginUnregister", arg1: a, arg2: 0, arg3: 0 },
     }
@@ -149,6 +184,7 @@ module memory_registry {
       backing_mem' = backing_mem,
       hca_mrs' = hca_mrs,
       reg_state' = reg_state.put(a, { ...entry, status: RActive }),
+      pins' = pins,
       published' = published,
       last_action' = { kind: "FinishUnregisterHcaErr", arg1: a, arg2: 0, arg3: 0 },
     }
@@ -170,6 +206,7 @@ module memory_registry {
       backing_mem' = backing_mem.exclude(freedSet),
       hca_mrs' = removeMrKey(hca_mrs, entry.handle),
       reg_state' = removeRegKey(reg_state, a),
+      pins' = pins,
       published' = if (publishOk) published.exclude(Set(a)) else published,
       last_action' = {
         kind: "FinishUnregisterOk",
@@ -189,6 +226,7 @@ module memory_registry {
     backing_mem' = backing_mem.exclude(Set(a)),
     hca_mrs' = hca_mrs,
     reg_state' = reg_state,
+    pins' = pins,
     published' = published,
     last_action' = { kind: "FreeUnregistered", arg1: a, arg2: 0, arg3: 0 },
   }
@@ -200,6 +238,8 @@ module memory_registry {
       allocateDirectRollback(a),
       allocateStagedOk(a),
       allocateStagedRollback(a),
+      pinBuffer(a),
+      unpinBuffer(a),
       beginUnregister(a),
       finishUnregisterHcaErr(a),
       finishUnregisterOk(a, false, true),
@@ -239,11 +279,20 @@ module memory_registry {
   val inv_registered_backing_live: bool =
     reg_state.keys().forall(a => backing_mem.contains(a))
 
+  // 5. Any pinned buffer is registered and active (never unregistering or freed).
+  val inv_pinned_buffers_active: bool =
+    USER_ADDRS.forall(a =>
+      pins.get(a) >= 0 and (
+        pins.get(a) > 0 implies (reg_state.keys().contains(a) and reg_state.get(a).status == RActive)
+      )
+    )
+
   val all_invariants: bool = all {
     inv_no_dma_uaf,
     inv_mr_registry_bijection,
     inv_staging_conservation,
     inv_registered_backing_live,
+    inv_pinned_buffers_active,
   }
 
   // =========================================================================

@@ -290,6 +290,15 @@ impl SimRdmaBackend {
         flat_idx: usize,
         inject_err: Option<WcStatus>,
     ) -> Result<bool> {
+        Ok(self.deliver_deferred_wr_info(flat_idx, inject_err)?.is_some())
+    }
+
+    /// Deliver one deferred WQE and return `(shard_id, slice_id, succeeded)` if delivered.
+    pub fn deliver_deferred_wr_info(
+        &self,
+        flat_idx: usize,
+        inject_err: Option<WcStatus>,
+    ) -> Result<Option<(usize, crate::types::SliceId, bool)>> {
         let wr_opt = {
             let mut eps = self.state.endpoints.lock().unwrap();
             let mut remaining = flat_idx;
@@ -305,36 +314,37 @@ impl SimRdmaBackend {
         };
 
         let Some((is_reset, wr)) = wr_opt else {
-            return Ok(false);
+            return Ok(None);
         };
+        let (shard_id, slice_id) = (wr.shard_id, wr.slice_id);
 
         if is_reset {
             self.state.push_cq(
-                wr.shard_id,
+                shard_id,
                 RdmaWorkCompletion {
-                    slice_id: wr.slice_id,
+                    slice_id,
                     status: WcStatus::FlushErr,
                 },
             );
-            return Ok(true);
+            return Ok(Some((shard_id, slice_id, false)));
         }
 
         if let Some(err_status) = inject_err {
             self.state.push_cq(
-                wr.shard_id,
+                shard_id,
                 RdmaWorkCompletion {
-                    slice_id: wr.slice_id,
+                    slice_id,
                     status: err_status,
                 },
             );
-            return Ok(true);
+            return Ok(Some((shard_id, slice_id, false)));
         }
 
-        self.execute_wr_now(wr)?;
-        Ok(true)
+        let succeeded = self.execute_wr_now(wr)?;
+        Ok(Some((shard_id, slice_id, succeeded)))
     }
 
-    fn execute_wr_now(&self, wr: RdmaWr) -> Result<()> {
+    fn execute_wr_now(&self, wr: RdmaWr) -> Result<bool> {
         {
             let mut faults = self.state.faults.lock().unwrap();
             if faults.fail_next_wqes > 0 {
@@ -346,7 +356,7 @@ impl SimRdmaBackend {
                         status: WcStatus::RetryExceeded,
                     },
                 );
-                return Ok(());
+                return Ok(false);
             }
             if faults.down_rails.contains(&(
                 wr.local_nic,
@@ -360,7 +370,7 @@ impl SimRdmaBackend {
                         status: WcStatus::RetryExceeded,
                     },
                 );
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -375,7 +385,7 @@ impl SimRdmaBackend {
                     status: WcStatus::TransportErr("invalid lkey".into()),
                 },
             );
-            return Ok(());
+            return Ok(false);
         }
 
         let peer = self.fabric.get_node(&wr.peer_segment_name)?;
@@ -387,7 +397,7 @@ impl SimRdmaBackend {
                     status: WcStatus::TransportErr("invalid rkey".into()),
                 },
             );
-            return Ok(());
+            return Ok(false);
         }
 
         let len = wr.length as usize;
@@ -431,7 +441,7 @@ impl SimRdmaBackend {
                 status: WcStatus::Success,
             },
         );
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -627,7 +637,8 @@ impl RdmaBackend for SimRdmaBackend {
             }
         }
 
-        self.execute_wr_now(wr)
+        let _ = self.execute_wr_now(wr)?;
+        Ok(())
     }
 
     fn poll_cq(

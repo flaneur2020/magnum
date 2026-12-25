@@ -325,6 +325,17 @@ impl EngineShard {
         st.machine.state().endpoints.len()
     }
 
+    /// Count of non-terminal (`Queued` + `Inflight`) slices with `length > 0` on this shard.
+    pub fn active_nonzero_slice_count(&self) -> usize {
+        let st = self.state.lock().unwrap();
+        let m = st.machine.state();
+        m.queued_slices
+            .iter()
+            .chain(m.inflight_slices.iter())
+            .filter(|sid| m.slices.get(sid).map(|s| s.length > 0).unwrap_or(false))
+            .count()
+    }
+
     pub fn allocate_batch(&self, max_size: usize) -> Result<BatchId> {
         let mut st = self.state.lock().unwrap();
         let outcome = Self::apply_action(&mut st, EngineAction::AllocateBatch { max_size })?;
@@ -353,7 +364,7 @@ impl EngineShard {
         notification: Option<(SegmentId, Notification)>,
     ) -> Result<()> {
         let now_ns = self.ctx.clock.now_ns();
-        let (outcome, pinned_slices) = {
+        let outcome = {
             let mut st = self.state.lock().unwrap();
             let outcome = Self::apply_action(
                 &mut st,
@@ -364,19 +375,15 @@ impl EngineShard {
                     now_ns,
                 },
             )?;
-            let pinned: Vec<(u64, u64)> = outcome
-                .created_slices
-                .iter()
-                .filter_map(|sid| {
-                    let s = st.machine.state().slices.get(sid)?;
-                    Some((s.source_addr, s.length))
-                })
-                .collect();
-            (outcome, pinned)
+            // Pin slices BEFORE releasing `self.state` so a background shard worker
+            // cannot schedule, complete, and `unpin_slice` them before `pin_slice` runs.
+            for sid in &outcome.created_slices {
+                if let Some(s) = st.machine.state().slices.get(sid) {
+                    self.ctx.registry.pin_slice(s.source_addr, s.length);
+                }
+            }
+            outcome
         };
-        for (src_addr, len) in pinned_slices {
-            self.ctx.registry.pin_slice(src_addr, len);
-        }
         self.execute_effects(outcome.effects)
     }
 
@@ -847,5 +854,28 @@ impl EngineShard {
             })();
             let _ = tx.send((local_ep_id, res));
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_id_bit_packing_is_bijective_and_disjoint_from_passive_endpoints() {
+        let shard_edges = [0usize, 1, 7, 255, MAX_SHARDS - 1];
+        let local_edges = [0u64, 1, 42, 0xFFFF_FFFF, LOCAL_ID_MASK];
+
+        for &shard in &shard_edges {
+            for &local in &local_edges {
+                let encoded = encode_sharded_raw(shard, local);
+                let (dec_shard, dec_local) = decode_sharded_raw(encoded);
+                assert_eq!((dec_shard, dec_local), (shard, local));
+                assert!(
+                    encoded < PASSIVE_EP_BASE,
+                    "encoded initiator ID {encoded:#x} must never collide with PASSIVE_EP_BASE ({PASSIVE_EP_BASE:#x})"
+                );
+            }
+        }
     }
 }
