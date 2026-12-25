@@ -12,7 +12,15 @@ pub struct RailState {
     pub cooldown_ns: TimestampNs,
     pub last_error_ns: TimestampNs,
     pub paused: bool,
+    pub paused_at_ns: TimestampNs,
     pub resume_at_ns: TimestampNs,
+}
+
+impl RailState {
+    #[inline]
+    fn cooldown_elapsed(&self, now_ns: TimestampNs) -> bool {
+        now_ns.saturating_sub(self.paused_at_ns) >= self.cooldown_ns
+    }
 }
 
 /// Deterministic circuit-breaker & rail-optimized routing monitor.
@@ -100,7 +108,7 @@ impl RailMonitor {
             return true;
         };
         if st.paused {
-            if now_ns >= st.resume_at_ns {
+            if st.cooldown_elapsed(now_ns) {
                 st.paused = false;
                 st.error_count = 0;
                 return true;
@@ -116,7 +124,7 @@ impl RailMonitor {
         let Some(st) = self.rail_states.get(&(local_nic, remote_nic)) else {
             return true;
         };
-        !st.paused || now_ns >= st.resume_at_ns
+        !st.paused || st.cooldown_elapsed(now_ns)
     }
 
     /// Record a transport failure on `(local_nic, remote_nic)` at `now_ns`.
@@ -134,18 +142,19 @@ impl RailMonitor {
 
         // Already paused and cooldown has NOT elapsed: do not double-escalate cooldown
         // on concurrent inflight slice failures from the same dead rail.
-        if st.paused && now_ns < st.resume_at_ns {
+        if st.paused && !st.cooldown_elapsed(now_ns) {
             st.last_error_ns = now_ns;
             return true;
         }
 
         // If cooldown had elapsed (`resumed`) or error window expired, start a fresh count.
-        let resumed = st.paused && now_ns >= st.resume_at_ns;
+        let resumed = st.paused && st.cooldown_elapsed(now_ns);
         let window_expired =
             st.error_count == 0 || now_ns.saturating_sub(st.last_error_ns) > self.error_window_ns;
         if resumed || window_expired {
             st.error_count = 1;
             st.paused = false;
+            st.paused_at_ns = 0;
             st.resume_at_ns = 0;
         } else {
             st.error_count = st.error_count.saturating_add(1);
@@ -161,6 +170,7 @@ impl RailMonitor {
                 st.cooldown_ns.saturating_mul(2).min(max_cd)
             };
             st.paused = true;
+            st.paused_at_ns = now_ns;
             st.resume_at_ns = now_ns.saturating_add(st.cooldown_ns);
             return true;
         }

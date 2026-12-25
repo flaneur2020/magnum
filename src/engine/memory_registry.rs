@@ -587,6 +587,14 @@ impl MemoryRegistry {
         mem_type: MemType,
         options: MemoryOptions,
     ) -> Result<()> {
+        if !self.memory.contains(addr, length) {
+            return Err(MagnumError::NotFound(format!(
+                "device buffer out of bounds: addr={addr:#x}, length={length}"
+            )));
+        }
+        let staging_len = usize::try_from(length).map_err(|_| {
+            MagnumError::InvalidArgument(format!("staging length {length} exceeds usize::MAX"))
+        })?;
         let numa = self
             .topology
             .get_mem_by_name(&options.location)
@@ -594,7 +602,7 @@ impl MemoryRegistry {
             .unwrap_or(0);
         let staging_loc = format!("cpu:{numa}");
 
-        let staging_addr = self.memory.allocate_at(length as usize, &staging_loc)?;
+        let staging_addr = self.memory.allocate_at(staging_len, &staging_loc)?;
         let mr = match self
             .backend
             .register_memory(&MemoryRegSpec::host(staging_addr, length, options.perm))

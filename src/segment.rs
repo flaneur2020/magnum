@@ -43,13 +43,16 @@ fn default_host_mem_type() -> MemType {
 
 impl BufferDesc {
     pub fn contains_range(&self, addr: u64, length: u64) -> bool {
+        if self.length == 0 {
+            return false;
+        }
         let Some(req_end) = addr.checked_add(length) else {
             return false;
         };
         let Some(buf_end) = self.addr.checked_add(self.length) else {
             return false;
         };
-        addr >= self.addr && req_end <= buf_end
+        addr >= self.addr && addr < buf_end && req_end <= buf_end
     }
 
     pub fn lkey_for(&self, nic: NicId) -> Option<u32> {

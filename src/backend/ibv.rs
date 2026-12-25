@@ -120,7 +120,10 @@ impl IbvLoader {
         let mut num_devices: c_int = 0;
         let list = unsafe { (self.ibv_get_device_list)(&mut num_devices) };
         if list.is_null() {
-            return Ok(Vec::new());
+            return Err(MagnumError::Transport(format!(
+                "ibv_get_device_list failed: {}",
+                std::io::Error::last_os_error()
+            )));
         }
         let mut names = Vec::with_capacity(num_devices.max(0) as usize);
         for i in 0..num_devices {
@@ -142,7 +145,10 @@ impl IbvLoader {
         let mut num_devices: c_int = 0;
         let list = unsafe { (self.ibv_get_device_list)(&mut num_devices) };
         if list.is_null() {
-            return Ok(false);
+            return Err(MagnumError::Transport(format!(
+                "ibv_get_device_list failed: {}",
+                std::io::Error::last_os_error()
+            )));
         }
         let mut opened = false;
         for i in 0..num_devices {

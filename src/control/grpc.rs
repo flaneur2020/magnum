@@ -190,12 +190,29 @@ impl GrpcControlPlane {
             Arc::new(RwLock::new(None));
         let notify_handler: Arc<RwLock<Option<NotifyHandler>>> = Arc::new(RwLock::new(None));
 
-        let listener = run_blocking_on(&handle, TcpListener::bind(bind_addr))
-            .map_err(|e| MagnumError::Io(format!("failed to bind gRPC listener {bind_addr}: {e}")))?;
-        let local_addr = listener
-            .local_addr()
-            .map_err(|e| MagnumError::Io(format!("failed to query gRPC local addr: {e}")))?
-            .to_string();
+        let mut owned_runtime = owned_runtime;
+        let listener = match run_blocking_on(&handle, TcpListener::bind(bind_addr)) {
+            Ok(l) => l,
+            Err(e) => {
+                if let Some(rt) = owned_runtime.take() {
+                    shutdown_runtime_safely(rt);
+                }
+                return Err(MagnumError::Io(format!(
+                    "failed to bind gRPC listener {bind_addr}: {e}"
+                )));
+            }
+        };
+        let local_addr = match listener.local_addr() {
+            Ok(a) => a.to_string(),
+            Err(e) => {
+                if let Some(rt) = owned_runtime.take() {
+                    shutdown_runtime_safely(rt);
+                }
+                return Err(MagnumError::Io(format!(
+                    "failed to query gRPC local addr: {e}"
+                )));
+            }
+        };
 
         let service = GrpcControlServiceImpl {
             local_segment: Arc::clone(&local_segment),
@@ -283,21 +300,24 @@ where
     }
 }
 
+/// Shut down an owned Tokio runtime without panicking if called from inside an active Tokio context.
+fn shutdown_runtime_safely(rt: Runtime) {
+    if Handle::try_current().is_ok() {
+        std::thread::spawn(move || {
+            rt.shutdown_timeout(Duration::from_secs(2));
+        });
+    } else {
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
+}
+
 impl Drop for GrpcControlPlane {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
         if let Some(rt) = self.owned_runtime.take() {
-            if Handle::try_current().is_ok() {
-                // Dropping a Tokio Runtime from inside a Tokio worker thread panics;
-                // offload shutdown to a plain OS thread.
-                std::thread::spawn(move || {
-                    rt.shutdown_timeout(Duration::from_secs(2));
-                });
-            } else {
-                rt.shutdown_timeout(Duration::from_secs(2));
-            }
+            shutdown_runtime_safely(rt);
         }
     }
 }

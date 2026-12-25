@@ -140,17 +140,37 @@ impl MemorySpace for SimMemorySpace {
     }
 
     fn write(&self, addr: u64, offset: usize, data: &[u8]) -> Result<()> {
-        let target = addr
-            .checked_add(offset as u64)
-            .ok_or_else(|| MagnumError::InvalidArgument("write address + offset overflow".into()))?;
-        self.copy_in(target, data)
+        let total_len = (offset as u64)
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| MagnumError::InvalidArgument("write offset + length overflow".into()))?;
+        let mut bufs = self.buffers.write().unwrap();
+        let Some((base, buf)) =
+            find_containing_entry_mut(&mut bufs, addr, total_len, |b| b.data.len() as u64)
+        else {
+            return Err(MagnumError::NotFound(format!(
+                "buffer out of bounds: addr={addr:#x}, offset={offset}, len={}",
+                data.len()
+            )));
+        };
+        let off = (addr - base) as usize + offset;
+        buf.data[off..off + data.len()].copy_from_slice(data);
+        Ok(())
     }
 
     fn read(&self, addr: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
-        let target = addr
-            .checked_add(offset as u64)
-            .ok_or_else(|| MagnumError::InvalidArgument("read address + offset overflow".into()))?;
-        self.copy_out(target, len)
+        let total_len = (offset as u64)
+            .checked_add(len as u64)
+            .ok_or_else(|| MagnumError::InvalidArgument("read offset + length overflow".into()))?;
+        let bufs = self.buffers.read().unwrap();
+        let Some((base, buf)) =
+            find_containing_entry(&bufs, addr, total_len, |b| b.data.len() as u64)
+        else {
+            return Err(MagnumError::NotFound(format!(
+                "buffer out of bounds: addr={addr:#x}, offset={offset}, len={len}"
+            )));
+        };
+        let off = (addr - base) as usize + offset;
+        Ok(buf.data[off..off + len].to_vec())
     }
 
     /// Zero-heap-allocation stack-chunked copy between two local buffers in O(log N).

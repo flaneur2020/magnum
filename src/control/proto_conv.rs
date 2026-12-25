@@ -105,49 +105,68 @@ impl From<&Topology> for pb::TopologyMsg {
     }
 }
 
-impl From<pb::TopologyMsg> for Topology {
-    fn from(msg: pb::TopologyMsg) -> Self {
-        let nic_list = msg
-            .nic_list
-            .into_iter()
-            .map(|n| NicEntry {
+impl TryFrom<pb::TopologyMsg> for Topology {
+    type Error = crate::error::MagnumError;
+
+    fn try_from(msg: pb::TopologyMsg) -> crate::error::Result<Self> {
+        let mut nic_list = Vec::with_capacity(msg.nic_list.len());
+        for n in msg.nic_list {
+            let numa_node = usize::try_from(n.numa_node).map_err(|_| {
+                crate::error::MagnumError::InvalidArgument(format!(
+                    "TopologyMsg nic numa_node out of usize range: {}",
+                    n.numa_node
+                ))
+            })?;
+            nic_list.push(NicEntry {
                 name: n.name,
                 pci_bus_id: n.pci_bus_id,
                 nic_type: pb::NicType::try_from(n.nic_type)
                     .unwrap_or(pb::NicType::Unknown)
                     .into(),
-                numa_node: n.numa_node as usize,
+                numa_node,
                 bw_gbps: n.bw_gbps,
-            })
-            .collect();
+            });
+        }
 
-        let mem_list = msg
-            .mem_list
-            .into_iter()
-            .map(|m| {
-                let mut device_list: [Vec<NicId>; DEVICE_PRIORITY_RANKS] =
-                    std::array::from_fn(|_| Vec::new());
-                for (i, tier) in m
-                    .device_list
-                    .into_iter()
-                    .take(DEVICE_PRIORITY_RANKS)
-                    .enumerate()
-                {
-                    device_list[i] = tier.nic_ids.into_iter().map(|id| NicId(id as usize)).collect();
+        let mut mem_list = Vec::with_capacity(msg.mem_list.len());
+        for m in msg.mem_list {
+            let mut device_list: [Vec<NicId>; DEVICE_PRIORITY_RANKS] =
+                std::array::from_fn(|_| Vec::new());
+            for (i, tier) in m
+                .device_list
+                .into_iter()
+                .take(DEVICE_PRIORITY_RANKS)
+                .enumerate()
+            {
+                let mut ids = Vec::with_capacity(tier.nic_ids.len());
+                for id in tier.nic_ids {
+                    let idx = usize::try_from(id).map_err(|_| {
+                        crate::error::MagnumError::InvalidArgument(format!(
+                            "TopologyMsg nic_id out of usize range: {id}"
+                        ))
+                    })?;
+                    ids.push(NicId(idx));
                 }
-                MemEntry {
-                    name: m.name,
-                    pci_bus_id: m.pci_bus_id,
-                    mem_type: pb::MemType::try_from(m.mem_type)
-                        .unwrap_or(pb::MemType::Unknown)
-                        .into(),
-                    numa_node: m.numa_node as usize,
-                    device_list,
-                }
-            })
-            .collect();
+                device_list[i] = ids;
+            }
+            let numa_node = usize::try_from(m.numa_node).map_err(|_| {
+                crate::error::MagnumError::InvalidArgument(format!(
+                    "TopologyMsg mem numa_node out of usize range: {}",
+                    m.numa_node
+                ))
+            })?;
+            mem_list.push(MemEntry {
+                name: m.name,
+                pci_bus_id: m.pci_bus_id,
+                mem_type: pb::MemType::try_from(m.mem_type)
+                    .unwrap_or(pb::MemType::Unknown)
+                    .into(),
+                numa_node,
+                device_list,
+            });
+        }
 
-        Topology { nic_list, mem_list }
+        Ok(Topology { nic_list, mem_list })
     }
 }
 
@@ -207,11 +226,19 @@ impl TryFrom<pb::SegmentDescMsg> for SegmentDesc {
                 "SegmentDescMsg missing required memory field".into(),
             )
         })?;
-        let topology = mem.topology.map(Topology::from).unwrap_or_default();
-        let mut buffers: Vec<BufferDesc> = mem
-            .buffers
-            .into_iter()
-            .map(|b| BufferDesc {
+        let topology = match mem.topology {
+            Some(t) => Topology::try_from(t)?,
+            None => Topology::default(),
+        };
+        let mut buffers: Vec<BufferDesc> = Vec::with_capacity(mem.buffers.len());
+        for b in mem.buffers {
+            if b.length == 0 || b.addr.checked_add(b.length).is_none() {
+                return Err(crate::error::MagnumError::InvalidArgument(format!(
+                    "BufferDescMsg invalid range: addr={:#x}, length={}",
+                    b.addr, b.length
+                )));
+            }
+            buffers.push(BufferDesc {
                 addr: b.addr,
                 length: b.length,
                 location: b.location,
@@ -231,9 +258,20 @@ impl TryFrom<pb::SegmentDescMsg> for SegmentDesc {
                     .unwrap_or(pb::MemType::Unknown)
                     .into(),
                 gdr_registered: b.gdr_registered,
-            })
-            .collect();
+            });
+        }
         buffers.sort_by_key(|b| b.addr);
+        for w in buffers.windows(2) {
+            if w[0].addr + w[0].length > w[1].addr {
+                return Err(crate::error::MagnumError::InvalidArgument(format!(
+                    "SegmentDescMsg contains overlapping buffers: [{:#x}, {:#x}) and [{:#x}, {:#x})",
+                    w[0].addr,
+                    w[0].addr + w[0].length,
+                    w[1].addr,
+                    w[1].addr + w[1].length
+                )));
+            }
+        }
         let mut devices = Vec::with_capacity(mem.devices.len());
         for d in mem.devices {
             let lid = u16::try_from(d.lid).map_err(|_| {

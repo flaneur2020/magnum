@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::control::{BootstrapHandler, ControlPlane, NotifyHandler};
@@ -11,10 +11,11 @@ use crate::types::Notification;
 #[derive(Default)]
 pub struct InMemoryControlFabric {
     segments: RwLock<BTreeMap<String, SegmentDesc>>,
-    bootstrap_handlers: RwLock<BTreeMap<String, BootstrapHandler>>,
-    notify_handlers: RwLock<BTreeMap<String, NotifyHandler>>,
+    bootstrap_handlers: RwLock<BTreeMap<String, (u64, BootstrapHandler)>>,
+    notify_handlers: RwLock<BTreeMap<String, (u64, NotifyHandler)>>,
     /// Directed partitioned pairs `(from_addr, to_addr)` simulating asymmetric network partitions.
     partitioned: RwLock<BTreeSet<(String, String)>>,
+    next_node_id: AtomicU64,
 }
 
 impl InMemoryControlFabric {
@@ -44,7 +45,9 @@ impl InMemoryControlFabric {
 
     /// Attach a node endpoint at `local_addr` (e.g. `"sim://node-a:9000"`).
     pub fn attach_node(self: &Arc<Self>, local_addr: impl Into<String>) -> Arc<InMemoryControlNode> {
+        let node_id = self.next_node_id.fetch_add(1, Ordering::SeqCst) + 1;
         Arc::new(InMemoryControlNode {
+            node_id,
             local_addr: local_addr.into(),
             fabric: Arc::clone(self),
             fail_next_publish: AtomicUsize::new(0),
@@ -55,10 +58,17 @@ impl InMemoryControlFabric {
 
 /// Per-node handle into an [`InMemoryControlFabric`].
 pub struct InMemoryControlNode {
+    node_id: u64,
     local_addr: String,
     fabric: Arc<InMemoryControlFabric>,
     fail_next_publish: AtomicUsize,
     fail_next_bootstrap: AtomicUsize,
+}
+
+impl Drop for InMemoryControlNode {
+    fn drop(&mut self) {
+        self.clear_handlers();
+    }
 }
 
 impl InMemoryControlNode {
@@ -104,13 +114,25 @@ impl ControlPlane for InMemoryControlNode {
     }
 
     fn fetch_segment(&self, segment_name: &str) -> Result<SegmentDesc> {
-        self.fabric
+        let desc = self
+            .fabric
             .segments
             .read()
             .unwrap()
             .get(segment_name)
             .cloned()
-            .ok_or_else(|| MagnumError::NotFound(format!("segment {segment_name}")))
+            .ok_or_else(|| MagnumError::NotFound(format!("segment {segment_name}")))?;
+        let peer_addr = &desc.memory.rpc_server_addr;
+        if peer_addr != &self.local_addr
+            && (self.fabric.is_partitioned(&self.local_addr, peer_addr)
+                || self.fabric.is_partitioned(peer_addr, &self.local_addr))
+        {
+            return Err(MagnumError::ControlPlane(format!(
+                "network partition: {} <-> {peer_addr}",
+                self.local_addr
+            )));
+        }
+        Ok(desc)
     }
 
     fn register_bootstrap_handler(&self, handler: BootstrapHandler) {
@@ -118,7 +140,7 @@ impl ControlPlane for InMemoryControlNode {
             .bootstrap_handlers
             .write()
             .unwrap()
-            .insert(self.local_addr.clone(), handler);
+            .insert(self.local_addr.clone(), (self.node_id, handler));
     }
 
     fn register_notify_handler(&self, handler: NotifyHandler) {
@@ -126,20 +148,19 @@ impl ControlPlane for InMemoryControlNode {
             .notify_handlers
             .write()
             .unwrap()
-            .insert(self.local_addr.clone(), handler);
+            .insert(self.local_addr.clone(), (self.node_id, handler));
     }
 
     fn clear_handlers(&self) {
-        self.fabric
-            .bootstrap_handlers
-            .write()
-            .unwrap()
-            .remove(&self.local_addr);
-        self.fabric
-            .notify_handlers
-            .write()
-            .unwrap()
-            .remove(&self.local_addr);
+        let mut bs = self.fabric.bootstrap_handlers.write().unwrap();
+        if bs.get(&self.local_addr).is_some_and(|(id, _)| *id == self.node_id) {
+            bs.remove(&self.local_addr);
+        }
+        drop(bs);
+        let mut nf = self.fabric.notify_handlers.write().unwrap();
+        if nf.get(&self.local_addr).is_some_and(|(id, _)| *id == self.node_id) {
+            nf.remove(&self.local_addr);
+        }
     }
 
     fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
@@ -160,7 +181,7 @@ impl ControlPlane for InMemoryControlNode {
             .read()
             .unwrap()
             .get(peer_rpc_addr)
-            .cloned()
+            .map(|(_, h)| Arc::clone(h))
             .ok_or_else(|| {
                 MagnumError::ControlPlane(format!("no bootstrap handler at {peer_rpc_addr}"))
             })?;
@@ -180,7 +201,7 @@ impl ControlPlane for InMemoryControlNode {
             .read()
             .unwrap()
             .get(peer_rpc_addr)
-            .cloned()
+            .map(|(_, h)| Arc::clone(h))
             .ok_or_else(|| {
                 MagnumError::ControlPlane(format!("no notify handler at {peer_rpc_addr}"))
             })?;

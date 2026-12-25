@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::backend::{
@@ -72,6 +72,7 @@ impl SimRdmaFabric {
             shard_cqs: RwLock::new(BTreeMap::new()),
             faults: Mutex::new(SimFaultConfig::default()),
             next_mr_handle: AtomicU64::new(1),
+            next_poll_shard: AtomicUsize::new(0),
             sharded_cq: AtomicBool::new(true),
             gdr_supported: AtomicBool::new(true),
             dmabuf_supported: AtomicBool::new(true),
@@ -94,12 +95,25 @@ impl SimRdmaFabric {
         })
     }
 
+    fn alloc_nonzero_u32(counter: &AtomicU32) -> u32 {
+        let mut cur = counter.load(Ordering::SeqCst);
+        loop {
+            let val = if cur == 0 { 1 } else { cur };
+            let next = val.wrapping_add(1);
+            let next = if next == 0 { 1 } else { next };
+            match counter.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return val,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     fn alloc_key(&self) -> u32 {
-        self.next_mr_key.fetch_add(1, Ordering::SeqCst)
+        Self::alloc_nonzero_u32(&self.next_mr_key)
     }
 
     fn alloc_qp_num(&self) -> u32 {
-        self.next_qp_num.fetch_add(1, Ordering::SeqCst)
+        Self::alloc_nonzero_u32(&self.next_qp_num)
     }
 
     fn get_node(&self, segment_name: &str) -> Result<Arc<SimNodeState>> {
@@ -132,6 +146,10 @@ pub struct SimFaultConfig {
 }
 
 struct SimEndpoint {
+    local_nic: NicId,
+    num_qps: usize,
+    peer_segment: Option<String>,
+    remote_nic: Option<NicId>,
     connected: bool,
     reset: bool,
     inflight_wrs: Vec<RdmaWr>,
@@ -145,6 +163,7 @@ struct SimNodeState {
     shard_cqs: RwLock<BTreeMap<usize, Arc<Mutex<VecDeque<RdmaWorkCompletion>>>>>,
     faults: Mutex<SimFaultConfig>,
     next_mr_handle: AtomicU64,
+    next_poll_shard: AtomicUsize,
     sharded_cq: AtomicBool,
     gdr_supported: AtomicBool,
     dmabuf_supported: AtomicBool,
@@ -358,6 +377,12 @@ impl SimRdmaBackend {
         flat_idx: usize,
         inject_err: Option<WcStatus>,
     ) -> Result<Option<(usize, crate::types::SliceId, bool)>> {
+        if matches!(inject_err, Some(WcStatus::Success)) {
+            return Err(MagnumError::InvalidArgument(
+                "inject_err must be an error status, not WcStatus::Success".into(),
+            ));
+        }
+
         let wr_opt = {
             let mut eps = self.state.endpoints.lock().unwrap();
             let mut remaining = flat_idx;
@@ -471,7 +496,19 @@ impl SimRdmaBackend {
             return Ok(false);
         }
 
-        let len = wr.length as usize;
+        let Ok(len) = usize::try_from(wr.length) else {
+            self.state.push_cq(
+                wr.shard_id,
+                RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: WcStatus::TransportErr(format!(
+                        "wr.length {} exceeds usize::MAX",
+                        wr.length
+                    )),
+                },
+            );
+            return Ok(false);
+        };
         let local_is_dev = self
             .state
             .memory
@@ -550,6 +587,17 @@ impl RdmaBackend for SimRdmaBackend {
                 ));
             }
         }
+        if spec.length == 0 {
+            return Err(MagnumError::InvalidArgument(
+                "cannot register zero-length memory region".into(),
+            ));
+        }
+        if spec.addr.checked_add(spec.length).is_none() {
+            return Err(MagnumError::InvalidArgument(format!(
+                "MR address + length overflow: addr={:#x}, length={}",
+                spec.addr, spec.length
+            )));
+        }
         if !self.state.memory.contains(spec.addr, spec.length) {
             return Err(MagnumError::NotFound(format!(
                 "buffer out of bounds: addr={:#x}, length={}",
@@ -564,11 +612,27 @@ impl RdmaBackend for SimRdmaBackend {
                     "GPUDirect RDMA not supported on this simulated HCA".into(),
                 ));
             }
-            if caps.dmabuf && spec.dmabuf.is_some() {
-                self.state
-                    .dmabuf_registrations
-                    .fetch_add(1, Ordering::SeqCst);
-                GdrRegistrationKind::DmaBuf
+            if caps.dmabuf {
+                if let Some(info) = spec.dmabuf {
+                    if info.fd < 0
+                        || info.size < spec.length
+                        || info.offset.checked_add(spec.length).is_none()
+                    {
+                        return Err(MagnumError::InvalidArgument(format!(
+                            "invalid dmabuf descriptor: fd={}, offset={}, size={}, req_len={}",
+                            info.fd, info.offset, info.size, spec.length
+                        )));
+                    }
+                    self.state
+                        .dmabuf_registrations
+                        .fetch_add(1, Ordering::SeqCst);
+                    GdrRegistrationKind::DmaBuf
+                } else {
+                    self.state
+                        .peermem_registrations
+                        .fetch_add(1, Ordering::SeqCst);
+                    GdrRegistrationKind::PeerMem
+                }
             } else {
                 self.state
                     .peermem_registrations
@@ -625,9 +689,20 @@ impl RdmaBackend for SimRdmaBackend {
     fn create_endpoint_qps(
         &self,
         ep_id: EndpointId,
-        _local_nic: NicId,
+        local_nic: NicId,
         num_qps: usize,
     ) -> Result<(Vec<u32>, u32)> {
+        if num_qps == 0 {
+            return Err(MagnumError::InvalidArgument(
+                "create_endpoint_qps requires num_qps > 0".into(),
+            ));
+        }
+        if local_nic.0 >= self.state.devices.len() {
+            return Err(MagnumError::NotFound(format!(
+                "local nic {local_nic:?} out of range (devices={})",
+                self.state.devices.len()
+            )));
+        }
         let mut eps = self.state.endpoints.lock().unwrap();
         if eps.contains_key(&ep_id) {
             return Err(MagnumError::InvalidState(format!(
@@ -639,6 +714,10 @@ impl RdmaBackend for SimRdmaBackend {
         eps.insert(
             ep_id,
             SimEndpoint {
+                local_nic,
+                num_qps,
+                peer_segment: None,
+                remote_nic: None,
                 connected: false,
                 reset: false,
                 inflight_wrs: Vec::new(),
@@ -650,11 +729,21 @@ impl RdmaBackend for SimRdmaBackend {
     fn connect_endpoint_qps(
         &self,
         ep_id: EndpointId,
-        _peer_segment: &str,
-        _peer_nic: &str,
-        _peer_qp_nums: &[u32],
+        peer_segment: &str,
+        peer_nic: &str,
+        peer_qp_nums: &[u32],
         _peer_notify_qp: u32,
     ) -> Result<()> {
+        let peer = self.fabric.get_node(peer_segment)?;
+        let remote_nic_idx = peer
+            .devices
+            .iter()
+            .position(|d| d.name == peer_nic)
+            .ok_or_else(|| {
+                MagnumError::NotFound(format!(
+                    "peer nic '{peer_nic}' not found on segment '{peer_segment}'"
+                ))
+            })?;
         let mut eps = self.state.endpoints.lock().unwrap();
         let ep = eps
             .get_mut(&ep_id)
@@ -664,6 +753,20 @@ impl RdmaBackend for SimRdmaBackend {
                 "cannot connect a reset endpoint".into(),
             ));
         }
+        if ep.connected {
+            return Err(MagnumError::InvalidState(format!(
+                "endpoint {ep_id:?} is already connected"
+            )));
+        }
+        if peer_qp_nums.len() != ep.num_qps {
+            return Err(MagnumError::InvalidArgument(format!(
+                "peer_qp_nums len {} != endpoint num_qps {}",
+                peer_qp_nums.len(),
+                ep.num_qps
+            )));
+        }
+        ep.peer_segment = Some(peer_segment.to_string());
+        ep.remote_nic = Some(NicId(remote_nic_idx));
         ep.connected = true;
         Ok(())
     }
@@ -693,7 +796,23 @@ impl RdmaBackend for SimRdmaBackend {
     }
 
     fn destroy_endpoint_qps(&self, ep_id: EndpointId) -> Result<()> {
-        self.state.endpoints.lock().unwrap().remove(&ep_id);
+        let flushed = self
+            .state
+            .endpoints
+            .lock()
+            .unwrap()
+            .remove(&ep_id)
+            .map(|ep| ep.inflight_wrs)
+            .unwrap_or_default();
+        for wr in flushed {
+            self.state.push_cq(
+                wr.shard_id,
+                RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: WcStatus::FlushErr,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -712,7 +831,7 @@ impl RdmaBackend for SimRdmaBackend {
             let ep = eps
                 .get_mut(&wr.ep_id)
                 .ok_or_else(|| MagnumError::NotFound(format!("endpoint {:?}", wr.ep_id)))?;
-            if ep.reset || !ep.connected {
+            if ep.reset {
                 self.state.push_cq(
                     wr.shard_id,
                     RdmaWorkCompletion {
@@ -721,6 +840,27 @@ impl RdmaBackend for SimRdmaBackend {
                     },
                 );
                 return Ok(());
+            }
+            if !ep.connected {
+                return Err(MagnumError::InvalidState(format!(
+                    "cannot post_rdma on unconnected endpoint {:?}",
+                    wr.ep_id
+                )));
+            }
+            if wr.qp_index >= ep.num_qps {
+                return Err(MagnumError::InvalidArgument(format!(
+                    "qp_index {} out of range (num_qps={})",
+                    wr.qp_index, ep.num_qps
+                )));
+            }
+            if wr.local_nic != ep.local_nic
+                || ep.peer_segment.as_deref() != Some(wr.peer_segment_name.as_str())
+                || ep.remote_nic != Some(wr.remote_nic)
+            {
+                return Err(MagnumError::InvalidArgument(format!(
+                    "WR routing mismatch on connected endpoint {:?}",
+                    wr.ep_id
+                )));
             }
             let faults = self.state.faults.lock().unwrap();
             if faults.stall_completions || faults.defer_completions {
@@ -761,12 +901,17 @@ impl RdmaBackend for SimRdmaBackend {
             .values()
             .cloned()
             .collect();
+        if queues.is_empty() || max_entries == 0 {
+            return Ok(Vec::new());
+        }
+        // Round-robin starting cursor prevents lower-numbered shards from starving higher ones.
+        let start = self.state.next_poll_shard.fetch_add(1, Ordering::Relaxed) % queues.len();
         let mut out = Vec::new();
-        for q in queues {
+        for i in 0..queues.len() {
             if out.len() >= max_entries {
                 break;
             }
-            let mut guard = q.lock().unwrap();
+            let mut guard = queues[(start + i) % queues.len()].lock().unwrap();
             while out.len() < max_entries {
                 match guard.pop_front() {
                     Some(wc) => out.push(wc),

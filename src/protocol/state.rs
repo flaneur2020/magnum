@@ -50,6 +50,7 @@ impl ProtocolConfig {
         self.max_endpoints = self.max_endpoints.max(1);
         self.max_retry_count = self.max_retry_count.max(1);
         self.block_size = self.block_size.max(1);
+        self.slice_timeout_ns = self.slice_timeout_ns.max(1);
         self
     }
 }

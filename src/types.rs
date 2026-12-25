@@ -290,9 +290,18 @@ impl VirtualClock {
     }
 
     pub fn advance(&self, delta_ns: TimestampNs) -> TimestampNs {
-        self.now
-            .fetch_add(delta_ns, std::sync::atomic::Ordering::SeqCst)
-            + delta_ns
+        use std::sync::atomic::Ordering;
+        let mut cur = self.now.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_add(delta_ns);
+            match self
+                .now
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     pub fn set(&self, ts_ns: TimestampNs) {

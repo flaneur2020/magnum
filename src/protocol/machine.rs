@@ -152,12 +152,13 @@ impl ProtocolMachine {
         self.state.queued_slices.iter().copied().collect()
     }
 
-    /// O(active): inflight slice IDs that have exceeded `slice_timeout_ns` at `now_ns`.
+    /// O(active): inflight and queued slice IDs that have exceeded `slice_timeout_ns` at `now_ns`.
     pub fn timed_out_slice_ids(&self, now_ns: TimestampNs) -> Vec<SliceId> {
         let timeout_ns = self.state.config.slice_timeout_ns;
         self.state
             .inflight_slices
             .iter()
+            .chain(self.state.queued_slices.iter())
             .copied()
             .filter(|sid| {
                 self.state
@@ -323,10 +324,13 @@ impl ProtocolMachine {
                 .ok_or_else(|| MagnumError::NotFound(format!("batch {batch_id:?}")))?;
             (b.task_ids.len(), b.max_size, b.notification.is_some())
         };
-        if current_len + requests.len() > max_size {
+        if current_len
+            .checked_add(requests.len())
+            .is_none_or(|total| total > max_size)
+        {
             return Err(MagnumError::InvalidArgument(format!(
                 "batch capacity {max_size} exceeded by {}",
-                current_len + requests.len()
+                current_len.saturating_add(requests.len())
             )));
         }
         if notification.is_some() && has_notif {
@@ -718,25 +722,50 @@ impl ProtocolMachine {
         out: &mut StepOutcome,
     ) -> Result<()> {
         let effective_now = now_ns.max(self.state.now_ns);
-        {
+        let is_queued = {
             let slice = self
                 .state
                 .slices
                 .get(&slice_id)
                 .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
-            if !matches!(slice.state, SliceState::Inflight { .. }) {
-                self.advance_clock(now_ns);
-                return Ok(());
+            match slice.state {
+                SliceState::Inflight { .. } => {
+                    if effective_now.saturating_sub(slice.enqueue_ts)
+                        < self.state.config.slice_timeout_ns
+                    {
+                        return Err(MagnumError::InvalidState(
+                            "slice has not reached timeout threshold".into(),
+                        ));
+                    }
+                    false
+                }
+                SliceState::Queued => {
+                    if effective_now.saturating_sub(slice.enqueue_ts)
+                        < self.state.config.slice_timeout_ns
+                    {
+                        return Err(MagnumError::InvalidState(
+                            "slice has not reached timeout threshold".into(),
+                        ));
+                    }
+                    true
+                }
+                _ => {
+                    self.advance_clock(now_ns);
+                    return Ok(());
+                }
             }
-            if effective_now.saturating_sub(slice.enqueue_ts)
-                < self.state.config.slice_timeout_ns
-            {
-                return Err(MagnumError::InvalidState(
-                    "slice has not reached timeout threshold".into(),
-                ));
-            }
-        }
+        };
         self.advance_clock(now_ns);
+
+        if is_queued {
+            self.state.queued_slices.remove(&slice_id);
+            let slice_mut = self.state.slices.get_mut(&slice_id).unwrap();
+            let task_id = slice_mut.task_id;
+            slice_mut.state = SliceState::Timeout;
+            out.terminated_slice = Some((slice_mut.source_addr, slice_mut.length));
+            self.resolve_slice_in_task(task_id, TransferStatus::Timeout, 0, &mut out.effects);
+            return Ok(());
+        }
 
         let Some((task_id, _, path)) = self.release_inflight_slice(
             slice_id,
@@ -873,7 +902,7 @@ impl ProtocolMachine {
             };
             if outcome == TransferStatus::Completed {
                 task.success_slices += 1;
-                task.transferred_bytes += transferred;
+                task.transferred_bytes = task.transferred_bytes.saturating_add(transferred);
             } else {
                 task.failed_slices += 1;
                 if task.first_error.is_none() {
@@ -1009,13 +1038,13 @@ impl ProtocolMachine {
         (
             BTreeMap<(EndpointId, usize), usize>,
             BTreeMap<EndpointId, usize>,
-            BTreeMap<NicId, u64>,
+            BTreeMap<NicId, u128>,
         ),
         InvariantViolation,
     > {
         let mut actual_qp_depth: BTreeMap<(EndpointId, usize), usize> = BTreeMap::new();
         let mut actual_ep_inflight: BTreeMap<EndpointId, usize> = BTreeMap::new();
-        let mut actual_nic_bytes: BTreeMap<NicId, u64> = BTreeMap::new();
+        let mut actual_nic_bytes: BTreeMap<NicId, u128> = BTreeMap::new();
         let mut expected_queued = 0usize;
         let mut expected_inflight = 0usize;
 
@@ -1054,7 +1083,7 @@ impl ProtocolMachine {
                         ))
                     })?;
                     let entry = actual_nic_bytes.entry(ep.path.local_nic).or_insert(0);
-                    *entry = entry.saturating_add(slice.length);
+                    *entry = entry.saturating_add(slice.length as u128);
                 }
                 _ => {}
             }
@@ -1118,7 +1147,7 @@ impl ProtocolMachine {
 
     fn check_quota_invariants(
         &self,
-        actual_nic_bytes: &BTreeMap<NicId, u64>,
+        actual_nic_bytes: &BTreeMap<NicId, u128>,
     ) -> std::result::Result<(), InvariantViolation> {
         for (&nic, entry) in &self.state.quota.devices {
             let expected = actual_nic_bytes.get(&nic).copied().unwrap_or(0);

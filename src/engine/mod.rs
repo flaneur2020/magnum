@@ -434,14 +434,18 @@ impl TransferEngine {
     }
 
     pub fn close_segment(&self, id: SegmentId) -> Result<()> {
-        if self.shards.iter().any(|s| s.has_active_slices_for(id)) {
+        if self
+            .shards
+            .iter()
+            .any(|s| s.has_active_slices_for(id) || s.has_handshaking_endpoints_for(id))
+        {
             return Err(MagnumError::Busy(format!(
-                "cannot close segment {id:?} while transfer slices are still active"
+                "cannot close segment {id:?} while transfer slices or handshakes are still active"
             )));
         }
         self.ctx.segments.close_remote(id)?;
         for shard in &self.shards {
-            shard.remove_peer_segment(id);
+            shard.close_peer_segment(id);
         }
         Ok(())
     }
@@ -588,6 +592,12 @@ impl Drop for TransferEngine {
         // Release bootstrap/notify closures from ControlPlane so shared control-plane
         // instances don't retain this engine's backend or passive QPs after Drop.
         self.ctx.control.clear_handlers();
+        // Close shard handshake receivers FIRST so any queued or in-flight handshake task
+        // drained during `ThreadedHandshakeDriver::drop` sees `tx.send().is_err()` and
+        // destroys its own QPs instead of leaking them into an unread channel.
+        for shard in &self.shards {
+            shard.close_handshake_channel();
+        }
         // Destroy all passive responder QPs and live initiator QPs so none leak in the backend.
         let passive: Vec<EndpointId> = self
             .passive_eps

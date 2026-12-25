@@ -413,7 +413,7 @@ fn dst_asymmetric_control_partition_and_node_restart_recovery() {
     }
     assert_eq!(
         node_a.get_overall_status(a_to_b).unwrap().status,
-        TransferStatus::Failed
+        TransferStatus::Timeout
     );
     node_a.free_batch(a_to_b).unwrap();
 

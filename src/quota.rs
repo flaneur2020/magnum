@@ -11,7 +11,7 @@ pub struct DeviceQuotaEntry {
     pub nic_id: NicId,
     pub bw_gbps: f64,
     pub numa_node: usize,
-    pub active_bytes: u64,
+    pub active_bytes: u128,
     /// Smoothed fixed latency overhead (seconds) learned via EWMA.
     pub beta0: f64,
 }
@@ -82,9 +82,7 @@ impl DeviceQuota {
         }
     }
 
-    /// Predict completion time (in seconds) if `length` bytes are dispatched on `nic`.
-    pub fn predict_time_sec(&self, nic: NicId, length: u64) -> Option<f64> {
-        let d = self.devices.get(&nic)?;
+    fn predict_entry(d: &DeviceQuotaEntry, length: u64) -> f64 {
         let safe_bw = if d.bw_gbps.is_finite() && d.bw_gbps > 0.0 {
             d.bw_gbps
         } else {
@@ -96,21 +94,33 @@ impl DeviceQuota {
             0.0
         };
         let bytes_per_sec = (safe_bw * 1e9) / 8.0;
-        let queued = d.active_bytes.saturating_add(length) as f64;
-        Some(safe_beta0 + queued / bytes_per_sec)
+        let queued = d.active_bytes.saturating_add(length as u128) as f64;
+        safe_beta0 + queued / bytes_per_sec
+    }
+
+    /// Predict completion time (in seconds) if `length` bytes are dispatched on `nic`.
+    pub fn predict_time_sec(&self, nic: NicId, length: u64) -> Option<f64> {
+        let d = self.devices.get(&nic)?;
+        Some(Self::predict_entry(d, length))
     }
 
     /// Pure read-only NIC selection: chooses the candidate NIC with lowest predicted time.
+    /// Untracked candidate NICs are evaluated using [`DeviceQuotaEntry::default_for`] so they
+    /// are never starved behind busy tracked NICs.
     pub fn choose_best(&self, length: u64, candidates: &[NicId]) -> Option<NicId> {
         candidates
             .iter()
             .copied()
-            .filter_map(|nic| self.predict_time_sec(nic, length).map(|t| (nic, t)))
+            .map(|nic| {
+                let t = self
+                    .predict_time_sec(nic, length)
+                    .unwrap_or_else(|| Self::predict_entry(&DeviceQuotaEntry::default_for(nic), length));
+                (nic, t)
+            })
             .min_by(|(a_id, a_t), (b_id, b_t)| {
                 a_t.total_cmp(b_t).then_with(|| a_id.0.cmp(&b_id.0))
             })
             .map(|(nic, _)| nic)
-            .or_else(|| candidates.first().copied())
     }
 
     /// Debit `length` active bytes on `nic` when a slice transitions into `Inflight`.
@@ -119,14 +129,14 @@ impl DeviceQuota {
             .devices
             .entry(nic)
             .or_insert_with(|| DeviceQuotaEntry::default_for(nic));
-        entry.active_bytes = entry.active_bytes.saturating_add(length);
+        entry.active_bytes = entry.active_bytes.saturating_add(length as u128);
     }
 
     /// Credit `length` active bytes on `nic` when a slice leaves `Inflight`,
     /// updating smoothed latency `beta0` if `observed_sec` is provided.
     pub fn credit(&mut self, nic: NicId, length: u64, observed_sec: Option<f64>) {
         if let Some(d) = self.devices.get_mut(&nic) {
-            d.active_bytes = d.active_bytes.saturating_sub(length);
+            d.active_bytes = d.active_bytes.saturating_sub(length as u128);
             if let Some(obs) = observed_sec {
                 if obs.is_finite() && obs >= 0.0 {
                     let safe_bw = if d.bw_gbps.is_finite() && d.bw_gbps > 0.0 {
@@ -153,7 +163,7 @@ impl DeviceQuota {
         }
     }
 
-    pub fn active_bytes(&self, nic: NicId) -> u64 {
+    pub fn active_bytes(&self, nic: NicId) -> u128 {
         self.devices.get(&nic).map(|d| d.active_bytes).unwrap_or(0)
     }
 }

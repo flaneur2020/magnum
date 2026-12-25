@@ -186,7 +186,7 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
         let q_bytes = itf_as_u64(&pair[1]).unwrap();
         assert_eq!(
             st.quota.active_bytes(nic),
-            q_bytes,
+            q_bytes as u128,
             "step {step_idx}: quota_active[{nic:?}] mismatch"
         );
     }
@@ -1332,7 +1332,7 @@ fn quint_quota_scheduler_itf_traces_conform_to_rust() {
                 let q_active = itf_as_u64(&pair[1]["active_bytes"]).unwrap();
                 let r_dev = quota.devices.get(&nic).expect("nic must exist in Rust quota");
                 assert_eq!(
-                    r_dev.active_bytes, q_active,
+                    r_dev.active_bytes, q_active as u128,
                     "trace {seq} step {step_idx} ({kind}): active_bytes mismatch on {nic:?}"
                 );
                 let pred = quota.predict_time_sec(nic, 100).unwrap();
@@ -1611,6 +1611,152 @@ fn quint_memory_space_itf_traces_conform_to_rust() {
                     "trace {seq} step {step_idx} ({kind}): slot {i} byte mismatch"
                 );
             }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+#[test]
+fn quint_queued_timeout_itf_traces_conform_to_rust() {
+    let Some((_tmp, traces)) = run_quint_spec_traces("queued_timeout.qnt", "qtimeout", 4, 25)
+    else {
+        return;
+    };
+
+    let mut replayed = 0usize;
+    for (seq, trace) in traces.iter().enumerate() {
+        let mut cfg = quint_model_config();
+        cfg.slice_timeout_ns = 10;
+        cfg.max_qp_wr = 4;
+        let mut machine = ProtocolMachine::new(cfg);
+        let topo = Topology::synthetic(2, 1, 100);
+        machine.load_local_topology(&topo);
+        machine.load_peer_topology(SegmentId(1), &topo, &topo);
+
+        let path = PostPath {
+            local_nic: NicId(0),
+            remote_segment: SegmentId(1),
+            remote_nic: NicId(0),
+        };
+        let batch_id = machine
+            .step(EngineAction::AllocateBatch { max_size: 8 })
+            .unwrap()
+            .created_batch
+            .unwrap();
+        let mut cur_ep: Option<EndpointId> = None;
+        let mut active_pins = 0usize;
+        let mut sid_map: std::collections::BTreeMap<u64, SliceId> =
+            std::collections::BTreeMap::new();
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap();
+            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+
+            match kind {
+                "Init" => {}
+                "Tick" => {
+                    machine
+                        .step(EngineAction::Tick { now_ns: a1 })
+                        .unwrap();
+                }
+                "SubmitSlice" => {
+                    let out = machine
+                        .step(EngineAction::SubmitTransfer {
+                            batch_id,
+                            requests: vec![TransferRequest {
+                                opcode: OpCode::Write,
+                                source_addr: 0x1000,
+                                target_id: SegmentId(1),
+                                target_addr: 0x2000,
+                                length: 1024,
+                            }],
+                            notification: None,
+                            now_ns: a2,
+                        })
+                        .unwrap();
+                    sid_map.insert(a1, out.created_slices[0]);
+                    active_pins += 1;
+                }
+                "ScheduleSlice" => {
+                    let sid = sid_map[&a1];
+                    let ep = match cur_ep {
+                        Some(e)
+                            if machine
+                                .state()
+                                .endpoints
+                                .get(&e)
+                                .is_some_and(|r| r.status == EndpointStatus::Ready) =>
+                        {
+                            e
+                        }
+                        _ => {
+                            let new_ep = machine
+                                .step(EngineAction::CreateEndpoint { path })
+                                .unwrap()
+                                .created_endpoint
+                                .unwrap();
+                            machine
+                                .step(EngineAction::EndpointConnected { ep_id: new_ep })
+                                .unwrap();
+                            cur_ep = Some(new_ep);
+                            new_ep
+                        }
+                    };
+                    machine
+                        .step(EngineAction::ScheduleSlice {
+                            slice_id: sid,
+                            ep_id: ep,
+                            qp_index: 0,
+                            now_ns: a2,
+                        })
+                        .unwrap();
+                }
+                "CompleteOk" => {
+                    let sid = sid_map[&a1];
+                    let out = machine
+                        .step(EngineAction::CompleteSliceOk {
+                            slice_id: sid,
+                            now_ns: a2,
+                        })
+                        .unwrap();
+                    if out.terminated_slice.is_some() {
+                        active_pins -= 1;
+                    }
+                }
+                "TimeoutSlice" => {
+                    let sid = sid_map[&a1];
+                    assert!(
+                        machine.timed_out_slice_ids(a2).contains(&sid),
+                        "trace {seq} step {step_idx}: timed_out_slice_ids must include {sid:?}"
+                    );
+                    let out = machine
+                        .step(EngineAction::TimeoutSlice {
+                            slice_id: sid,
+                            now_ns: a2,
+                        })
+                        .unwrap();
+                    if out.terminated_slice.is_some() {
+                        active_pins -= 1;
+                    }
+                }
+                other => panic!("unknown queued_timeout action: {other}"),
+            }
+
+            machine.check_invariants().unwrap();
+            let q_pins = itf_as_usize(&qstate["active_pins"]).unwrap();
+            let q_inflight = itf_as_usize(&qstate["ep_inflight"]).unwrap();
+            assert_eq!(
+                active_pins, q_pins,
+                "trace {seq} step {step_idx} ({kind}): active_pins mismatch"
+            );
+            assert_eq!(
+                machine.state().inflight_slices.len(),
+                q_inflight,
+                "trace {seq} step {step_idx} ({kind}): inflight count mismatch"
+            );
         }
         replayed += 1;
     }

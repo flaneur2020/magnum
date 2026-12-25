@@ -154,9 +154,9 @@ pub struct SimWorld {
     clock: Arc<VirtualClock>,
     nodes: Vec<DstNode>,
     tracked: Vec<TrackedBatch>,
-    expected_notifs: BTreeSet<String>,
-    forbidden_notifs: BTreeSet<String>,
-    received_notifs: BTreeSet<String>,
+    expected_notifs: BTreeSet<(usize, String)>,
+    forbidden_notifs: BTreeSet<(usize, String)>,
+    received_notifs: BTreeSet<(usize, String)>,
     next_slot_cursor: usize,
     next_notif_seq: usize,
 }
@@ -804,9 +804,14 @@ impl SimWorld {
     }
 
     fn collect_notifications(&mut self) -> Result<()> {
-        for node in &self.nodes {
+        for (node_idx, node) in self.nodes.iter().enumerate() {
             for notif in node.engine.receive_notifications()? {
-                self.received_notifs.insert(notif.name);
+                if !self.received_notifs.insert((node_idx, notif.name.clone())) {
+                    return Err(MagnumError::InvalidState(format!(
+                        "DST seed {}: duplicate notification '{}' received on node {}",
+                        self.cfg.seed, notif.name, node.name
+                    )));
+                }
             }
         }
         Ok(())
@@ -860,7 +865,7 @@ impl SimWorld {
                     )));
                 }
                 if let Some(ref name) = t.notif_name {
-                    self.expected_notifs.insert(name.clone());
+                    self.expected_notifs.insert((t.dst_node, name.clone()));
                 }
                 if t.is_staged_gpu_read {
                     summary.staged_gpu_reads_verified += 1;
@@ -871,7 +876,7 @@ impl SimWorld {
                 summary.batches_completed += 1;
             } else {
                 if let Some(ref name) = t.notif_name {
-                    self.forbidden_notifs.insert(name.clone());
+                    self.forbidden_notifs.insert((t.dst_node, name.clone()));
                 }
                 summary.batches_failed_or_timed_out += 1;
             }

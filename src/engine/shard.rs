@@ -205,7 +205,22 @@ impl RdmaBackend for ShardedCqAdapter {
             return Ok(out);
         }
 
-        let polled = self.inner.poll_cq(None, max_entries)?;
+        let polled = match self.inner.poll_cq(None, max_entries) {
+            Ok(p) => p,
+            Err(err) => {
+                // Roll back already-dequeued completions to the front of `inboxes[sid]`
+                // so a transient `inner.poll_cq` error never drops valid WCs.
+                if !out.is_empty() {
+                    if let Some(inbox) = self.inboxes.get(sid) {
+                        let mut q = inbox.lock().unwrap();
+                        for wc in out.into_iter().rev() {
+                            q.push_front(wc);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
         for wc in polled {
             let (owner, _) = LocalSliceId::from_backend(wc.slice_id);
             if owner == sid && out.len() < max_entries {
@@ -265,7 +280,9 @@ pub(crate) struct EngineShard {
     poll_lock: Mutex<()>,
     state: Mutex<ShardState>,
     handshake_tx: Sender<HandshakeResult>,
-    handshake_rx: Mutex<Receiver<HandshakeResult>>,
+    handshake_rx: Mutex<Option<Receiver<HandshakeResult>>>,
+    /// Backend endpoint IDs whose `destroy_endpoint_qps` returned an error and must be retried.
+    pending_destroy_eps: Mutex<VecDeque<EndpointId>>,
 }
 
 impl EngineShard {
@@ -283,7 +300,8 @@ impl EngineShard {
                 recorder: None,
             }),
             handshake_tx,
-            handshake_rx: Mutex::new(handshake_rx),
+            handshake_rx: Mutex::new(Some(handshake_rx)),
+            pending_destroy_eps: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -316,7 +334,12 @@ impl EngineShard {
             queued_slices: m.queued_slices.len(),
             inflight_slices: m.inflight_slices.len(),
             sieve_waiting: m.sieve.waiting_len(),
-            active_quota_bytes: m.quota.devices.values().map(|d| d.active_bytes).sum(),
+            active_quota_bytes: m
+                .quota
+                .devices
+                .values()
+                .map(|d| d.active_bytes.min(u64::MAX as u128) as u64)
+                .fold(0u64, u64::saturating_add),
         }
     }
 
@@ -409,8 +432,8 @@ impl EngineShard {
         let mut first_err: Option<MagnumError> = None;
 
         did_work |= self.drain_handshakes(now_ns, &mut first_err);
-        did_work |= self.check_timeouts(now_ns, &mut first_err);
         did_work |= self.drain_completions(now_ns, &mut first_err);
+        did_work |= self.check_timeouts(now_ns, &mut first_err);
         did_work |= self.schedule_queued(now_ns, &mut first_err);
         did_work |= self.reclaim_endpoints(&mut first_err);
 
@@ -436,7 +459,10 @@ impl EngineShard {
 
     fn drain_handshakes(&self, now_ns: TimestampNs, first_err: &mut Option<MagnumError>) -> bool {
         let finished: Vec<HandshakeResult> = {
-            let rx = self.handshake_rx.lock().unwrap();
+            let rx_guard = self.handshake_rx.lock().unwrap();
+            let Some(rx) = rx_guard.as_ref() else {
+                return false;
+            };
             let mut list = Vec::new();
             while let Ok(res) = rx.try_recv() {
                 list.push(res);
@@ -646,11 +672,32 @@ impl EngineShard {
     }
 
     fn reclaim_endpoints(&self, first_err: &mut Option<MagnumError>) -> bool {
+        let mut did_work = false;
+
+        // Retry any previously failed backend QP destructions so none leak permanently.
+        let retry_eps: Vec<EndpointId> = {
+            self.pending_destroy_eps
+                .lock()
+                .unwrap()
+                .drain(..)
+                .collect()
+        };
+        for backend_ep_id in retry_eps {
+            did_work = true;
+            if let Err(err) = self.ctx.backend.destroy_endpoint_qps(backend_ep_id) {
+                self.pending_destroy_eps
+                    .lock()
+                    .unwrap()
+                    .push_back(backend_ep_id);
+                Self::record_err(first_err, err);
+            }
+        }
+
         let reclaimable = {
             let st = self.state.lock().unwrap();
             st.machine.reclaimable_endpoint_ids()
         };
-        let did_work = !reclaimable.is_empty();
+        did_work |= !reclaimable.is_empty();
         for ep_id in reclaimable {
             let outcome = {
                 let mut st = self.state.lock().unwrap();
@@ -719,14 +766,63 @@ impl EngineShard {
             })
     }
 
-    pub fn remove_peer_segment(&self, seg_id: SegmentId) {
+    pub fn has_handshaking_endpoints_for(&self, seg_id: SegmentId) -> bool {
+        let st = self.state.lock().unwrap();
+        st.machine
+            .state()
+            .endpoints
+            .values()
+            .any(|ep| ep.path.remote_segment == seg_id && ep.status == EndpointStatus::Handshaking)
+    }
+
+    /// Close a remote segment on this shard: reset & reclaim all idle endpoints targeting
+    /// `seg_id` so their backend QPs are freed immediately, and prune its `peer_rails`.
+    pub fn close_peer_segment(&self, seg_id: SegmentId) {
+        let _poll_guard = self.poll_lock.lock().unwrap();
+        let now_ns = self.ctx.clock.now_ns();
+        let ep_ids: Vec<EndpointId> = {
+            let st = self.state.lock().unwrap();
+            st.machine
+                .state()
+                .endpoints
+                .values()
+                .filter(|ep| ep.path.remote_segment == seg_id && ep.inflight_count == 0)
+                .map(|ep| ep.id)
+                .collect()
+        };
+        for ep_id in ep_ids {
+            let reset_effs = {
+                let mut st = self.state.lock().unwrap();
+                Self::apply_action(&mut st, EngineAction::ResetEndpoint { ep_id, now_ns })
+                    .map(|o| o.effects)
+                    .unwrap_or_default()
+            };
+            let _ = self.execute_effects(reset_effs);
+            let reclaim_effs = {
+                let mut st = self.state.lock().unwrap();
+                Self::apply_action(&mut st, EngineAction::ReclaimEndpoint { ep_id })
+                    .map(|o| o.effects)
+                    .unwrap_or_default()
+            };
+            let _ = self.execute_effects(reclaim_effs);
+        }
         let mut st = self.state.lock().unwrap();
         st.machine.remove_peer_rails(seg_id);
     }
 
+    /// Close `handshake_rx` before `destroy_all_endpoints()` during `TransferEngine::drop`
+    /// so any queued or in-flight handshake task sees `tx.send().is_err()` and destroys its own QPs.
+    pub fn close_handshake_channel(&self) {
+        let _ = self
+            .handshake_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
     pub fn destroy_all_endpoints(&self) {
         let ep_ids: Vec<EndpointId> = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.machine
                 .state()
                 .endpoints
@@ -737,17 +833,29 @@ impl EngineShard {
         for backend_ep_id in ep_ids {
             let _ = self.ctx.backend.destroy_endpoint_qps(backend_ep_id);
         }
+        let retry_eps: Vec<EndpointId> = self
+            .pending_destroy_eps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for backend_ep_id in retry_eps {
+            let _ = self.ctx.backend.destroy_endpoint_qps(backend_ep_id);
+        }
     }
 
     fn fail_unposted_slice(&self, slice_id: SliceId) {
         let now_ns = self.ctx.clock.now_ns();
         let (terminated_slice, effects) = {
             let mut st = self.state.lock().unwrap();
-            match st.machine.step(EngineAction::CompleteSliceErr {
-                slice_id,
-                is_flush: false,
-                now_ns,
-            }) {
+            match Self::apply_action(
+                &mut st,
+                EngineAction::CompleteSliceErr {
+                    slice_id,
+                    is_flush: false,
+                    now_ns,
+                },
+            ) {
                 Ok(out) => (out.terminated_slice, out.effects),
                 Err(_) => return,
             }
@@ -848,11 +956,12 @@ impl EngineShard {
                 }
 
                 EngineEffect::DestroyEndpoint { ep_id } => {
-                    if let Err(err) = self
-                        .ctx
-                        .backend
-                        .destroy_endpoint_qps(LocalEndpointId(ep_id).to_backend(shard_id))
-                    {
+                    let backend_ep_id = LocalEndpointId(ep_id).to_backend(shard_id);
+                    if let Err(err) = self.ctx.backend.destroy_endpoint_qps(backend_ep_id) {
+                        self.pending_destroy_eps
+                            .lock()
+                            .unwrap()
+                            .push_back(backend_ep_id);
                         Self::record_err(&mut first_err, err);
                     }
                 }
