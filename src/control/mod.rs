@@ -73,6 +73,8 @@ pub trait ControlPlane: Send + Sync {
     fn fetch_segment(&self, segment_name: &str) -> Result<SegmentDesc>;
     fn register_bootstrap_handler(&self, handler: BootstrapHandler);
     fn register_notify_handler(&self, handler: NotifyHandler);
+    /// Remove previously registered handlers (called on [`crate::TransferEngine`] drop).
+    fn clear_handlers(&self) {}
     fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc>;
     fn send_notify(&self, peer_rpc_addr: &str, notif: Notification) -> Result<()>;
 }

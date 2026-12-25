@@ -800,7 +800,8 @@ impl EngineShard {
         let ctx = Arc::clone(&self.ctx);
         let num_qps = ctx.params.endpoint.qp_mul_factor.max(1);
 
-        driver.drive(Box::new(move || {
+        let tx_err = self.handshake_tx.clone();
+        if let Err(err) = driver.drive(Box::new(move || {
             let res = (|| -> Result<()> {
                 let (local_qp_nums, local_notify_qp) =
                     ctx.backend
@@ -853,7 +854,11 @@ impl EngineShard {
                 Ok(())
             })();
             let _ = tx.send((local_ep_id, res));
-        }));
+        })) {
+            // Non-blocking backpressure: report immediate failure so EndpointConnectFailed
+            // cleans up the endpoint on the next poll without stalling `poll_work`.
+            let _ = tx_err.send((local_ep_id, Err(err)));
+        }
     }
 }
 

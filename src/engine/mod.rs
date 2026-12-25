@@ -11,7 +11,7 @@ pub use worker::{
     WorkerErrorHandler,
 };
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -104,9 +104,10 @@ impl EngineBuilder {
             .machine_id
             .unwrap_or_else(|| format!("machine-{}", self.segment_name));
         let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock::new()));
-        let handshake_driver = self
-            .handshake_driver
-            .unwrap_or_else(|| Arc::new(ThreadedHandshakeDriver::new()));
+        let handshake_driver = match self.handshake_driver {
+            Some(driver) => driver,
+            None => Arc::new(ThreadedHandshakeDriver::try_new()?),
+        };
 
         let backend = adapt_backend_for_shards(self.backend, num_shards);
 
@@ -209,9 +210,7 @@ impl TransferEngine {
             .saturating_mul(self.shards.len().max(1));
         let topo_for_bs = self.ctx.topology.clone();
         let next_passive_ep = Arc::new(AtomicU64::new(PASSIVE_EP_BASE));
-        type PassiveEpKey = (String, String, String);
-        let passive_eps: Arc<Mutex<BTreeMap<PassiveEpKey, EndpointId>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
+        let passive_eps: Arc<Mutex<VecDeque<EndpointId>>> = Arc::new(Mutex::new(VecDeque::new()));
 
         self.ctx
             .control
@@ -234,26 +233,15 @@ impl TransferEngine {
                     return Err(err);
                 }
 
-                // Bound passive responder QPs: destroy any superseded or evicted entry for this peer path.
-                let key = (
-                    req.local_segment_name.clone(),
-                    req.local_nic_name.clone(),
-                    req.peer_nic_name.clone(),
-                );
+                // Bound passive responder QPs via strict FIFO queue so multiple initiator
+                // shards on the same peer path coexist without clobbering each other.
                 let mut to_destroy = Vec::new();
                 {
-                    let mut map = passive_eps.lock().unwrap();
-                    if let Some(old_ep) = map.insert(key, passive_ep_id) {
-                        to_destroy.push(old_ep);
-                    }
-                    while map.len() > max_passive_eps {
-                        if let Some((oldest_key, _)) = map.iter().next() {
-                            let k = oldest_key.clone();
-                            if let Some(evicted_ep) = map.remove(&k) {
-                                to_destroy.push(evicted_ep);
-                            }
-                        } else {
-                            break;
+                    let mut queue = passive_eps.lock().unwrap();
+                    queue.push_back(passive_ep_id);
+                    while queue.len() > max_passive_eps {
+                        if let Some(oldest_ep) = queue.pop_front() {
+                            to_destroy.push(oldest_ep);
                         }
                     }
                 }
@@ -573,5 +561,13 @@ impl TransferEngine {
                 std::thread::sleep(Duration::from_micros(100));
             }
         }
+    }
+}
+
+impl Drop for TransferEngine {
+    fn drop(&mut self) {
+        // Release bootstrap/notify closures from ControlPlane so shared control-plane
+        // instances don't retain this engine's backend or passive QPs after Drop.
+        self.ctx.control.clear_handlers();
     }
 }

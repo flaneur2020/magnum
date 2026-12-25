@@ -129,6 +129,19 @@ impl ControlPlane for InMemoryControlNode {
             .insert(self.local_addr.clone(), handler);
     }
 
+    fn clear_handlers(&self) {
+        self.fabric
+            .bootstrap_handlers
+            .write()
+            .unwrap()
+            .remove(&self.local_addr);
+        self.fabric
+            .notify_handlers
+            .write()
+            .unwrap()
+            .remove(&self.local_addr);
+    }
+
     fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
         if self.fabric.is_partitioned(&self.local_addr, peer_rpc_addr) {
             return Err(MagnumError::ControlPlane(format!(

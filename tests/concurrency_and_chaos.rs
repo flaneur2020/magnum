@@ -379,7 +379,7 @@ fn threaded_handshake_driver_bounds_concurrency_and_joins_on_drop() {
     use magnum::engine::{HandshakeDriver, ThreadedHandshakeDriver};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let driver = ThreadedHandshakeDriver::with_capacity(2, 8);
+    let driver = ThreadedHandshakeDriver::with_capacity(2, 32);
     let active = Arc::new(AtomicUsize::new(0));
     let max_seen = Arc::new(AtomicUsize::new(0));
     let completed = Arc::new(AtomicUsize::new(0));
@@ -388,13 +388,15 @@ fn threaded_handshake_driver_bounds_concurrency_and_joins_on_drop() {
         let a = Arc::clone(&active);
         let m = Arc::clone(&max_seen);
         let c = Arc::clone(&completed);
-        driver.drive(Box::new(move || {
-            let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
-            m.fetch_max(cur, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(2));
-            a.fetch_sub(1, Ordering::SeqCst);
-            c.fetch_add(1, Ordering::SeqCst);
-        }));
+        driver
+            .drive(Box::new(move || {
+                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                m.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+                a.fetch_sub(1, Ordering::SeqCst);
+                c.fetch_add(1, Ordering::SeqCst);
+            }))
+            .unwrap();
     }
 
     // Dropping the driver closes the bounded sync_channel and joins every worker thread
@@ -405,6 +407,30 @@ fn threaded_handshake_driver_bounds_concurrency_and_joins_on_drop() {
         max_seen.load(Ordering::SeqCst) <= 2,
         "handshake pool exceeded configured 2-thread concurrency bound: {}",
         max_seen.load(Ordering::SeqCst)
+    );
+
+    // Non-blocking backpressure: a saturated 1-thread, 1-slot pool returns `Busy` immediately
+    let tight = ThreadedHandshakeDriver::try_with_capacity(1, 1).unwrap();
+    let gate = Arc::new(Barrier::new(2));
+    let g1 = Arc::clone(&gate);
+    tight
+        .drive(Box::new(move || {
+            g1.wait();
+        }))
+        .unwrap();
+    // Wait briefly until the worker pulls task 1 off the channel, then fill the 1-slot buffer
+    let mut got_busy = false;
+    for _ in 0..8 {
+        if matches!(tight.drive(Box::new(|| {})), Err(MagnumError::Busy(_))) {
+            got_busy = true;
+            break;
+        }
+    }
+    gate.wait();
+    drop(tight);
+    assert!(
+        got_busy,
+        "expected non-blocking Busy when handshake sync_channel is saturated"
     );
 }
 
@@ -468,4 +494,94 @@ fn inbound_notification_sync_channel_enforces_backpressure_bound() {
         )
         .unwrap();
     assert_eq!(engine.receive_notifications().unwrap().len(), 1);
+}
+
+#[test]
+fn multi_shard_passive_qps_coexist_and_engine_drop_clears_handlers() {
+    use magnum::control::ControlPlane;
+    use magnum::Notification;
+
+    let fabric = SimRdmaFabric::new();
+    let cp_fabric = InMemoryControlFabric::new();
+    let topo = Topology::synthetic(1, 1, 100); // 1 NIC so both shards share (mlx5_0 -> mlx5_0)
+
+    let backend_a = fabric.attach_node("pqp-a", &topo);
+    let backend_b = fabric.attach_node("pqp-b", &topo);
+    let cp_a = cp_fabric.attach_node("sim://pqp-a:9000");
+    let cp_b = cp_fabric.attach_node("sim://pqp-b:9000");
+
+    let mut params = RdmaParams::default();
+    params.workers.num_workers = 2;
+
+    let node_a = TransferEngine::builder(
+        "pqp-a",
+        topo.clone(),
+        backend_a.memory_space(),
+        backend_a,
+        cp_a.clone(),
+    )
+    .params(params.clone())
+    .build()
+    .unwrap();
+    let node_b = TransferEngine::builder(
+        "pqp-b",
+        topo,
+        backend_b.memory_space(),
+        backend_b.clone(),
+        cp_b.clone(),
+    )
+    .params(params)
+    .build()
+    .unwrap();
+
+    let src = node_a
+        .allocate_local_memory(4096, MemoryOptions::default())
+        .unwrap();
+    let dst = node_b
+        .allocate_local_memory(4096, MemoryOptions::default())
+        .unwrap();
+    let seg_b = node_a.open_segment("pqp-b").unwrap();
+
+    // Submit one batch on shard 0 and one on shard 1 over the exact same (mlx5_0 -> mlx5_0) path
+    let b0 = node_a.allocate_batch_on_shard(0, 1).unwrap();
+    let b1 = node_a.allocate_batch_on_shard(1, 1).unwrap();
+    for b in [b0, b1] {
+        node_a
+            .submit_transfer(
+                b,
+                vec![TransferRequest {
+                    opcode: OpCode::Write,
+                    source_addr: src,
+                    target_id: seg_b,
+                    target_addr: dst,
+                    length: 4096,
+                }],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        node_a.wait_batch(b0, Duration::from_secs(5)).unwrap().status,
+        TransferStatus::Completed
+    );
+    assert_eq!(
+        node_a.wait_batch(b1, Duration::from_secs(5)).unwrap().status,
+        TransferStatus::Completed
+    );
+
+    // Both shard 0's and shard 1's passive QPs must remain alive on node B (zero clobbering!)
+    assert_eq!(backend_b.live_endpoint_count(), 2);
+
+    // Dropping `node_b` must clear its registered handlers from `cp_b`
+    drop(node_b);
+    let after_drop = cp_a.send_notify(
+        cp_b.local_addr(),
+        Notification {
+            name: "post-drop".into(),
+            msg: "gone".into(),
+        },
+    );
+    assert!(
+        after_drop.is_err(),
+        "expected error after TransferEngine Drop cleared ControlPlane handlers"
+    );
 }

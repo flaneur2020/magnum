@@ -312,6 +312,11 @@ impl ControlPlane for GrpcControlPlane {
         *self.notify_handler.write().unwrap() = Some(handler);
     }
 
+    fn clear_handlers(&self) {
+        *self.bootstrap_handler.write().unwrap() = None;
+        *self.notify_handler.write().unwrap() = None;
+    }
+
     fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
         let ch = self.channel_for(peer_rpc_addr)?;
         let mut client = pb::control_service_client::ControlServiceClient::new(ch);

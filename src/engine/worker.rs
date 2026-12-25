@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -14,7 +14,9 @@ use crate::error::{MagnumError, Result};
 /// tests (DST) use [`QueuedHandshakeDriver`] so zero OS threads are spawned and
 /// handshake ordering is 100% controlled by a seeded PRNG.
 pub trait HandshakeDriver: Send + Sync {
-    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>);
+    /// Enqueue an asynchronous handshake task without blocking the caller.
+    /// Returns [`MagnumError::Busy`] if the driver's bounded queue is saturated.
+    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>) -> Result<()>;
 }
 
 type HandshakeTask = Box<dyn FnOnce() + Send + 'static>;
@@ -22,8 +24,9 @@ type HandshakeTask = Box<dyn FnOnce() + Send + 'static>;
 /// Default production driver: fixed-size worker thread pool backed by a bounded
 /// [`std::sync::mpsc::sync_channel`].
 ///
-/// Guarantees bounded concurrency (no unbounded fire-and-forget `std::thread::spawn`
-/// storms) and joins every worker thread cleanly on [`Drop`].
+/// Guarantees bounded concurrency, non-blocking `try_send` backpressure (never
+/// stalls shard `poll_work`), fallible thread-spawn rollback, and joins every
+/// worker thread cleanly on [`Drop`].
 pub struct ThreadedHandshakeDriver {
     tx: Mutex<Option<SyncSender<HandshakeTask>>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -37,12 +40,13 @@ impl Default for ThreadedHandshakeDriver {
 
 impl ThreadedHandshakeDriver {
     /// Create a pool with 4 worker threads and a bounded queue of 256 pending handshakes.
-    pub fn new() -> Self {
-        Self::with_capacity(4, 256)
+    pub fn try_new() -> Result<Self> {
+        Self::try_with_capacity(4, 256)
     }
 
-    /// Create a pool with `num_threads` worker threads and a bounded queue of `queue_cap`.
-    pub fn with_capacity(num_threads: usize, queue_cap: usize) -> Self {
+    /// Create a pool with `num_threads` worker threads and a bounded queue of `queue_cap`,
+    /// rolling back and joining already-spawned threads on OS spawn failure.
+    pub fn try_with_capacity(num_threads: usize, queue_cap: usize) -> Result<Self> {
         let num_threads = num_threads.max(1);
         let queue_cap = queue_cap.max(1);
         let (tx, rx) = mpsc::sync_channel::<HandshakeTask>(queue_cap);
@@ -51,7 +55,7 @@ impl ThreadedHandshakeDriver {
 
         for i in 0..num_threads {
             let rx_clone = Arc::clone(&rx);
-            let handle = std::thread::Builder::new()
+            let spawn_res = std::thread::Builder::new()
                 .name(format!("magnum-handshake-{i}"))
                 .spawn(move || loop {
                     let task = {
@@ -62,23 +66,55 @@ impl ThreadedHandshakeDriver {
                         Ok(f) => f(),
                         Err(_) => break,
                     }
-                })
-                .expect("failed to spawn handshake pool worker");
-            workers.push(handle);
+                });
+            match spawn_res {
+                Ok(handle) => workers.push(handle),
+                Err(io_err) => {
+                    drop(tx);
+                    for h in workers {
+                        let _ = h.join();
+                    }
+                    return Err(MagnumError::Io(format!(
+                        "failed to spawn handshake pool worker {i}: {io_err}"
+                    )));
+                }
+            }
         }
 
-        Self {
+        Ok(Self {
             tx: Mutex::new(Some(tx)),
             workers: Mutex::new(workers),
-        }
+        })
+    }
+
+    /// Panicking convenience constructor for tests.
+    pub fn new() -> Self {
+        Self::try_new().expect("failed to create ThreadedHandshakeDriver")
+    }
+
+    /// Panicking convenience constructor with custom bounds for tests.
+    pub fn with_capacity(num_threads: usize, queue_cap: usize) -> Self {
+        Self::try_with_capacity(num_threads, queue_cap)
+            .expect("failed to create ThreadedHandshakeDriver")
     }
 }
 
 impl HandshakeDriver for ThreadedHandshakeDriver {
-    fn drive(&self, task: HandshakeTask) {
+    fn drive(&self, task: HandshakeTask) -> Result<()> {
         let sender = self.tx.lock().unwrap().clone();
-        if let Some(tx) = sender {
-            let _ = tx.send(task);
+        let Some(tx) = sender else {
+            return Err(MagnumError::InvalidState(
+                "handshake driver pool is shut down".into(),
+            ));
+        };
+        match tx.try_send(task) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(MagnumError::Busy(
+                "handshake worker queue full".into(),
+            )),
+            Err(TrySendError::Disconnected(_)) => Err(MagnumError::InvalidState(
+                "handshake driver pool is shut down".into(),
+            )),
         }
     }
 }
@@ -138,8 +174,9 @@ impl QueuedHandshakeDriver {
 }
 
 impl HandshakeDriver for QueuedHandshakeDriver {
-    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>) -> Result<()> {
         self.pending.lock().unwrap().push_back(task);
+        Ok(())
     }
 }
 
