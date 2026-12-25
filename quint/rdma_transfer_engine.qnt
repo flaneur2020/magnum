@@ -53,6 +53,7 @@ module rdma_transfer_engine {
   type SliceRec = {
     id: SliceId,
     task_id: TaskId,
+    target_seg: SegmentId,
     state: SliceState,
     ep_id: EndpointId,
     qp_index: int,
@@ -350,10 +351,11 @@ module rdma_transfer_engine {
     last_action' = { kind: "Tick", arg1: now_ns + delta, arg2: 0, arg3: 0, arg4: 0 },
   }
 
-  action submitTask(nSlices: int): bool = all {
+  action submitTask(nSlices: int, targetSeg: SegmentId): bool = all {
     tasks.keys().size() < MAX_TASKS,
     nSlices >= 1,
     nSlices <= MAX_SLICES_PER_TASK,
+    REMOTE_SEGS.contains(targetSeg),
     val tid = next_task_id
     val newTask: TaskRec = {
       id: tid,
@@ -369,6 +371,7 @@ module rdma_transfer_engine {
       acc.put(sid, {
         id: sid,
         task_id: tid,
+        target_seg: targetSeg,
         state: SQueued,
         ep_id: 0,
         qp_index: 0,
@@ -393,7 +396,7 @@ module rdma_transfer_engine {
       quota_active' = quota_active,
       pending_handshakes' = pending_handshakes,
       inflight_wrs' = inflight_wrs,
-      last_action' = { kind: "SubmitTask", arg1: nSlices, arg2: now_ns, arg3: 0, arg4: 0 },
+      last_action' = { kind: "SubmitTask", arg1: nSlices, arg2: now_ns, arg3: targetSeg, arg4: 0 },
     }
   }
 
@@ -509,6 +512,7 @@ module rdma_transfer_engine {
     all {
       sl.state == SQueued,
       ep.status == EReady,
+      ep.path.remote_seg == sl.target_seg,
       ep.qp_wr_depth.get(qp) < MAX_QP_WR,
       val nextDepth = ep.qp_wr_depth.put(qp, ep.qp_wr_depth.get(qp) + 1)
       val nextVisited =
@@ -786,7 +790,8 @@ module rdma_transfer_engine {
     tick(delta),
 
     nondet nSlices = 1.to(MAX_SLICES_PER_TASK).oneOf()
-    submitTask(nSlices),
+    nondet targetSeg = REMOTE_SEGS.oneOf()
+    submitTask(nSlices, targetSeg),
 
     nondet path = ALL_PATHS.oneOf()
     createEndpoint(path),
@@ -964,7 +969,7 @@ module rdma_transfer_engine {
   // =========================================================================
   run happyPathTest = {
     init
-      .then(submitTask(2))
+      .then(submitTask(2, 1))
       .then(createEndpoint({ remote_seg: 1, local_nic: 0, remote_nic: 0 }))
       .then(endpointConnected(1))
       .then(scheduleSlice(1, 1, 0))
@@ -981,7 +986,7 @@ module rdma_transfer_engine {
 
   run retryAndFailoverTest = {
     init
-      .then(submitTask(1))
+      .then(submitTask(1, 1))
       .then(createEndpoint({ remote_seg: 1, local_nic: 0, remote_nic: 0 }))
       .then(endpointConnected(1))
       .then(scheduleSlice(1, 1, 0))
@@ -1001,7 +1006,7 @@ module rdma_transfer_engine {
 
   run timeoutAndReclaimTest = {
     init
-      .then(submitTask(1))
+      .then(submitTask(1, 1))
       .then(createEndpoint({ remote_seg: 1, local_nic: 0, remote_nic: 0 }))
       .then(endpointConnected(1))
       .then(scheduleSlice(1, 1, 0))

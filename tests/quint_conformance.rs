@@ -256,7 +256,7 @@ fn replay_itf_trace(trace: &ItfTrace) {
                 let req = TransferRequest {
                     opcode: OpCode::Write,
                     source_addr: 0x1000,
-                    target_id: SegmentId(1),
+                    target_id: SegmentId(a3),
                     target_addr: 0x2000,
                     length: n_slices * block_size,
                 };
@@ -1218,6 +1218,397 @@ fn quint_batch_lifecycle_itf_traces_conform_to_rust() {
                     machine.overall_status(bid).unwrap().status,
                     expected,
                     "trace {seq} step {step_idx} ({kind}): batch overall_status mismatch"
+                );
+            }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+fn run_quint_spec_traces(
+    spec_file: &str,
+    prefix: &str,
+    n_traces: usize,
+    max_steps: usize,
+) -> Option<(tempfile::TempDir, Vec<ItfTrace>)> {
+    if Command::new("quint").arg("--version").output().is_err() {
+        return None;
+    }
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let out_pattern = tmp_dir.path().join(format!("{prefix}_{{seq}}.itf.json"));
+    let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("quint")
+        .join(spec_file);
+    let output = Command::new("quint")
+        .args(["run"])
+        .arg(&spec_path)
+        .args([
+            "--invariant=all_invariants",
+            "--max-samples=200",
+            &format!("--max-steps={max_steps}"),
+            &format!("--n-traces={n_traces}"),
+            "--seed=0x20261225",
+        ])
+        .arg(format!("--out-itf={}", out_pattern.display()))
+        .output()
+        .expect("failed to execute quint");
+    assert!(
+        output.status.success(),
+        "quint run {spec_file} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut traces = Vec::new();
+    for seq in 0..n_traces {
+        let trace_path = tmp_dir.path().join(format!("{prefix}_{seq}.itf.json"));
+        if trace_path.exists() {
+            traces.push(
+                ItfTrace::from_json_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap(),
+            );
+        }
+    }
+    Some((tmp_dir, traces))
+}
+
+#[test]
+fn quint_quota_scheduler_itf_traces_conform_to_rust() {
+    use magnum::quota::DeviceQuota;
+    use magnum::topology::{NicEntry, NicType, Topology};
+
+    let Some((_tmp, traces)) = run_quint_spec_traces("quota_scheduler.qnt", "quota", 4, 25) else {
+        return;
+    };
+
+    let make_topo = |mask: u64| -> Topology {
+        let mut nic_list = Vec::new();
+        for idx in 0..3 {
+            let present = match mask {
+                1 => idx == 0,
+                2 => idx == 0 || idx == 1,
+                _ => idx == 0 || idx == 2,
+            };
+            nic_list.push(NicEntry {
+                name: format!("nic{idx}"),
+                pci_bus_id: String::new(),
+                nic_type: if present { NicType::Rdma } else { NicType::Tcp },
+                numa_node: 0,
+                bw_gbps: 100,
+            });
+        }
+        Topology {
+            nic_list,
+            mem_list: Vec::new(),
+        }
+    };
+
+    let mut replayed = 0usize;
+    for (seq, trace) in traces.iter().enumerate() {
+        let mut quota = DeviceQuota::default();
+        quota.load_topology(&make_topo(2));
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap();
+            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+            let a3 = itf_as_u64(&act["arg3"]).unwrap();
+
+            match kind {
+                "Init" => {}
+                "Debit" => quota.debit(NicId(a1 as usize), a2),
+                "Credit" => quota.credit(NicId(a1 as usize), a2, Some(a3 as f64 / 1e6)),
+                "LoadTopology" => quota.load_topology(&make_topo(a1)),
+                other => panic!("unknown quota_scheduler action: {other}"),
+            }
+
+            let q_devs = itf_as_map(&qstate["devices"]).unwrap();
+            assert_eq!(
+                quota.devices.len(),
+                q_devs.len(),
+                "trace {seq} step {step_idx} ({kind}): device table size mismatch"
+            );
+            for pair in q_devs {
+                let nic = NicId(itf_as_u64(&pair[0]).unwrap() as usize);
+                let q_active = itf_as_u64(&pair[1]["active_bytes"]).unwrap();
+                let r_dev = quota.devices.get(&nic).expect("nic must exist in Rust quota");
+                assert_eq!(
+                    r_dev.active_bytes, q_active,
+                    "trace {seq} step {step_idx} ({kind}): active_bytes mismatch on {nic:?}"
+                );
+                let pred = quota.predict_time_sec(nic, 100).unwrap();
+                assert!(pred.is_finite() && pred >= 0.0);
+            }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+#[test]
+fn quint_segment_manager_itf_traces_conform_to_rust() {
+    use magnum::segment::{SegmentDesc, SegmentManager};
+    use magnum::topology::Topology;
+    use magnum::types::LOCAL_SEGMENT_ID;
+
+    let Some((_tmp, traces)) = run_quint_spec_traces("segment_manager.qnt", "segmgr", 4, 25) else {
+        return;
+    };
+
+    let name_str = |n: u64| -> String {
+        if n == 0 {
+            "local-node".to_string()
+        } else {
+            format!("peer-{n}")
+        }
+    };
+    let make_desc = |n: u64| {
+        SegmentDesc::new(
+            name_str(n),
+            "machine-0",
+            Topology::synthetic(2, 1, 100),
+            "sim://0",
+        )
+    };
+
+    let mut replayed = 0usize;
+    for (seq, trace) in traces.iter().enumerate() {
+        let mgr = SegmentManager::new(make_desc(0));
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap();
+            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+
+            match kind {
+                "Init" => {}
+                "OpenRemote" => {
+                    let id = mgr.open_remote(make_desc(a1));
+                    assert_eq!(id.0, a2, "trace {seq} step {step_idx}: open_remote id mismatch");
+                }
+                "RefreshRemote" => {
+                    mgr.refresh_remote(SegmentId(a1), make_desc(a2)).unwrap();
+                }
+                "RefreshRemoteMismatch" => {
+                    assert!(mgr.refresh_remote(SegmentId(a1), make_desc(a2)).is_err());
+                }
+                "CloseRemote" => {
+                    mgr.close_remote(SegmentId(a1)).unwrap();
+                }
+                other => panic!("unknown segment_manager action: {other}"),
+            }
+
+            let q_id_to_name = itf_as_map(&qstate["id_to_name"]).unwrap();
+            assert_eq!(mgr.get(LOCAL_SEGMENT_ID).unwrap().name, "local-node");
+            for pair in q_id_to_name {
+                let sid = SegmentId(itf_as_u64(&pair[0]).unwrap());
+                let expected_name = name_str(itf_as_u64(&pair[1]).unwrap());
+                assert_eq!(
+                    mgr.get(sid).unwrap().name,
+                    expected_name,
+                    "trace {seq} step {step_idx} ({kind}): segment name mismatch"
+                );
+            }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+#[test]
+fn quint_sim_network_itf_traces_conform_to_rust() {
+    use magnum::backend::sim::SimRdmaFabric;
+    use magnum::backend::{MemoryRegSpec, RdmaBackend, RdmaWr, WcStatus};
+    use magnum::memory::MemorySpace;
+    use magnum::topology::{MemType, Topology};
+    use magnum::types::{OpCode, Permission};
+
+    let Some((_tmp, traces)) = run_quint_spec_traces("sim_network.qnt", "simnet", 4, 25) else {
+        return;
+    };
+
+    let mut replayed = 0usize;
+    for (seq, trace) in traces.iter().enumerate() {
+        let fabric = SimRdmaFabric::new();
+        let topo = Topology::synthetic(1, 1, 100);
+        let local_be = fabric.attach_node("local", &topo);
+        let remote_be = fabric.attach_node("remote", &topo);
+        local_be.configure_faults(|f| f.defer_completions = true);
+        remote_be.configure_faults(|f| f.defer_completions = true);
+        let local_mem = local_be.memory_space();
+        let remote_mem = remote_be.memory_space();
+
+        let local_buf = local_mem.allocate(4096).unwrap();
+        let local_mr = local_be
+            .register_memory(&MemoryRegSpec {
+                addr: local_buf,
+                length: 4096,
+                mem_type: MemType::Host,
+                device_id: 0,
+                perm: Permission::GlobalReadWrite,
+                dmabuf: None,
+            })
+            .unwrap();
+
+        let ep = EndpointId(1);
+        let r_ep = EndpointId(101);
+        let (l_qps, l_nqp) = local_be.create_endpoint_qps(ep, NicId(0), 1).unwrap();
+        let (r_qps, r_nqp) = remote_be.create_endpoint_qps(r_ep, NicId(0), 1).unwrap();
+        local_be
+            .connect_endpoint_qps(ep, "remote", "mlx5_0", &r_qps, r_nqp)
+            .unwrap();
+        remote_be
+            .connect_endpoint_qps(r_ep, "local", "mlx5_0", &l_qps, l_nqp)
+            .unwrap();
+
+        let mut remote_mrs: std::collections::BTreeMap<u64, (u64, u32)> =
+            std::collections::BTreeMap::new();
+        let mut next_wr = 1u64;
+        let mut rust_completed: std::collections::BTreeMap<u64, bool> =
+            std::collections::BTreeMap::new();
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap();
+            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+
+            match kind {
+                "Init" => {}
+                "RegisterRemoteMr" => {
+                    let perm = match a2 {
+                        0 => Permission::LocalReadWrite,
+                        1 => Permission::GlobalReadOnly,
+                        _ => Permission::GlobalReadWrite,
+                    };
+                    let addr = remote_mem.allocate(4096).unwrap();
+                    let reg = remote_be
+                        .register_memory(&MemoryRegSpec {
+                            addr,
+                            length: 4096,
+                            mem_type: MemType::Host,
+                            device_id: 0,
+                            perm,
+                            dmabuf: None,
+                        })
+                        .unwrap();
+                    remote_mrs.insert(a1, (addr, reg.rkeys[0]));
+                }
+                "FreeRemoteBuf" => {
+                    let (addr, _) = remote_mrs[&a1];
+                    remote_mem.free(addr).unwrap();
+                }
+                "PostWr" => {
+                    let (target_addr, rkey) = remote_mrs.get(&a1).copied().unwrap_or((0xDEAD, 0));
+                    let opcode = if a2 == 0 { OpCode::Read } else { OpCode::Write };
+                    let wid = next_wr;
+                    next_wr += 1;
+                    local_be
+                        .post_rdma(RdmaWr {
+                            shard_id: 0,
+                            slice_id: SliceId(wid),
+                            ep_id: ep,
+                            qp_index: 0,
+                            local_nic: NicId(0),
+                            remote_nic: NicId(0),
+                            peer_segment_name: "remote".into(),
+                            opcode,
+                            source_addr: local_buf,
+                            target_addr,
+                            length: 64,
+                            lkey: local_mr.lkeys[0],
+                            rkey,
+                        })
+                        .unwrap();
+                }
+                "DeliverWr" => {
+                    let _ = local_be.deliver_deferred_wr(0, None).unwrap();
+                    for wc in local_be.poll_cq(Some(0), 64).unwrap() {
+                        rust_completed.insert(wc.slice_id.0, matches!(wc.status, WcStatus::Success));
+                    }
+                }
+                other => panic!("unknown sim_network action: {other}"),
+            }
+
+            let q_comp = itf_as_map(&qstate["completed_wrs"]).unwrap();
+            assert_eq!(
+                rust_completed.len(),
+                q_comp.len(),
+                "trace {seq} step {step_idx} ({kind}): completed WQE count mismatch"
+            );
+            for pair in q_comp {
+                let wid = itf_as_u64(&pair[0]).unwrap();
+                let q_ok = parse_quint_tag(&pair[1]) == "WcOk";
+                assert_eq!(
+                    rust_completed.get(&wid).copied(),
+                    Some(q_ok),
+                    "trace {seq} step {step_idx} ({kind}): WQE {wid} outcome mismatch"
+                );
+            }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+#[test]
+fn quint_memory_space_itf_traces_conform_to_rust() {
+    use magnum::memory::MemorySpace;
+    use magnum::memory::sim::SimMemorySpace;
+
+    let Some((_tmp, traces)) = run_quint_spec_traces("memory_space.qnt", "memspace", 4, 25) else {
+        return;
+    };
+
+    // Scale each Quint slot by 32 KiB so a 6-slot copy is 192 KiB (> 64 KiB CHUNK!)
+    // directly exercising multi-chunk overlapping forward copies & atomic OOB failures!
+    const SLOT: usize = 32 * 1024;
+    const BUF_SLOTS: usize = 8;
+
+    let mut replayed = 0usize;
+    for (seq, trace) in traces.iter().enumerate() {
+        let mem = SimMemorySpace::new();
+        let base = mem.allocate(BUF_SLOTS * SLOT).unwrap();
+        for i in 0..BUF_SLOTS {
+            mem.write(base, i * SLOT, &vec![(i + 1) as u8; SLOT])
+                .unwrap();
+        }
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap() as usize;
+            let a2 = itf_as_u64(&act["arg2"]).unwrap() as usize;
+            let a3 = itf_as_u64(&act["arg3"]).unwrap() as usize;
+
+            match kind {
+                "Init" => {}
+                "CopyWithin" => {
+                    let res = mem.copy_between(
+                        base + (a1 * SLOT) as u64,
+                        base + (a2 * SLOT) as u64,
+                        a3 * SLOT,
+                    );
+                    let valid = a1 + a3 <= BUF_SLOTS && a2 + a3 <= BUF_SLOTS;
+                    assert_eq!(
+                        res.is_ok(),
+                        valid,
+                        "trace {seq} step {step_idx}: copy_between ok mismatch"
+                    );
+                }
+                "WriteByte" => {
+                    mem.write(base, a1 * SLOT, &vec![a2 as u8; SLOT]).unwrap();
+                }
+                other => panic!("unknown memory_space action: {other}"),
+            }
+
+            let q_buf = qstate["buf"].as_array().unwrap();
+            for (i, qv) in q_buf.iter().enumerate() {
+                let expected = itf_as_u64(qv).unwrap() as u8;
+                let got = mem.read(base, i * SLOT, 1).unwrap()[0];
+                assert_eq!(
+                    got, expected,
+                    "trace {seq} step {step_idx} ({kind}): slot {i} byte mismatch"
                 );
             }
         }

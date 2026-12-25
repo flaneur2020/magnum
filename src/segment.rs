@@ -187,6 +187,9 @@ impl SegmentManager {
     }
 
     pub fn open_remote(&self, desc: SegmentDesc) -> SegmentId {
+        if desc.name == self.local().name {
+            return LOCAL_SEGMENT_ID;
+        }
         let mut state = self.state.write().unwrap();
         if let Some(&existing) = state.name_to_id.get(&desc.name) {
             state.cache.insert(existing, Arc::new(desc));

@@ -79,11 +79,28 @@ impl SieveEndpointStore {
 
     /// Insert a newly created endpoint for `key`, evicting a victim if at capacity.
     /// Returns any replaced or evicted `EndpointId` (which is also placed in `waiting_list`).
+    /// Preserves the `active ∩ waiting_list == ∅` invariant even if `ep_id` was previously
+    /// active under another key or present in `waiting_list`.
     pub fn insert(&mut self, key: PostPath, ep_id: EndpointId) -> Option<EndpointId> {
+        self.waiting_list.remove(&ep_id);
+        let prev_key_for_ep = self
+            .active
+            .iter()
+            .find(|&(k, &(id, _))| id == ep_id && k != &key)
+            .map(|(k, _)| *k);
+        if let Some(old_key) = prev_key_for_ep {
+            self.active.remove(&old_key);
+            self.remove_from_order(&old_key);
+        }
+
         let replaced = if let Some((old_id, _)) = self.active.remove(&key) {
             self.remove_from_order(&key);
-            self.waiting_list.insert(old_id);
-            Some(old_id)
+            if old_id != ep_id {
+                self.waiting_list.insert(old_id);
+                Some(old_id)
+            } else {
+                None
+            }
         } else {
             None
         };

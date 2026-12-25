@@ -163,6 +163,7 @@ impl EngineBuilder {
             next_batch_shard: AtomicUsize::new(0),
             workers_running: AtomicBool::new(false),
             notify_rx: Mutex::new(notify_rx),
+            passive_eps: Arc::new(Mutex::new(VecDeque::new())),
         });
 
         engine.install_control_handlers(notify_tx);
@@ -183,6 +184,7 @@ pub struct TransferEngine {
     next_batch_shard: AtomicUsize,
     pub(crate) workers_running: AtomicBool,
     notify_rx: Mutex<Receiver<Notification>>,
+    passive_eps: Arc<Mutex<VecDeque<EndpointId>>>,
 }
 
 impl TransferEngine {
@@ -210,7 +212,7 @@ impl TransferEngine {
             .saturating_mul(self.shards.len().max(1));
         let topo_for_bs = self.ctx.topology.clone();
         let next_passive_ep = Arc::new(AtomicU64::new(PASSIVE_EP_BASE));
-        let passive_eps: Arc<Mutex<VecDeque<EndpointId>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let passive_eps = Arc::clone(&self.passive_eps);
 
         self.ctx
             .control
@@ -432,7 +434,16 @@ impl TransferEngine {
     }
 
     pub fn close_segment(&self, id: SegmentId) -> Result<()> {
-        self.ctx.segments.close_remote(id)
+        if self.shards.iter().any(|s| s.has_active_slices_for(id)) {
+            return Err(MagnumError::Busy(format!(
+                "cannot close segment {id:?} while transfer slices are still active"
+            )));
+        }
+        self.ctx.segments.close_remote(id)?;
+        for shard in &self.shards {
+            shard.remove_peer_segment(id);
+        }
+        Ok(())
     }
 
     pub fn get_segment_desc(&self, id: SegmentId) -> Result<Arc<SegmentDesc>> {
@@ -486,7 +497,7 @@ impl TransferEngine {
         notification: Option<(SegmentId, Notification)>,
     ) -> Result<()> {
         let (shard, local_batch) = self.resolve_batch(batch_id)?;
-        let requests = self.ctx.registry.prepare_transfer_requests(requests)?;
+        let (requests, _pin_guard) = self.ctx.registry.prepare_transfer_requests(requests)?;
         shard.submit_transfer(local_batch, requests, notification)
     }
 
@@ -521,10 +532,18 @@ impl TransferEngine {
     // =========================================================================
 
     pub fn poll_once(&self) -> Result<()> {
+        let mut first_err: Option<MagnumError> = None;
         for shard_id in 0..self.shards.len() {
-            self.poll_shard(shard_id)?;
+            if let Err(err) = self.poll_shard(shard_id) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn poll_shard(&self, shard_id: usize) -> Result<()> {
@@ -544,14 +563,14 @@ impl TransferEngine {
     /// using adaptive spin-then-sleep backoff to minimize tail latency.
     pub fn wait_batch(&self, batch_id: BatchId, timeout: Duration) -> Result<TaskStatus> {
         let shard_id = self.shard_of_batch(batch_id)?;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut spins: u32 = 0;
         loop {
             if !self.workers_running.load(Ordering::Acquire) {
                 self.poll_shard(shard_id)?;
             }
             let status = self.get_overall_status(batch_id)?;
-            if status.status.is_terminal() || Instant::now() >= deadline {
+            if status.status.is_terminal() || deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(status);
             }
             spins = spins.saturating_add(1);
@@ -569,5 +588,18 @@ impl Drop for TransferEngine {
         // Release bootstrap/notify closures from ControlPlane so shared control-plane
         // instances don't retain this engine's backend or passive QPs after Drop.
         self.ctx.control.clear_handlers();
+        // Destroy all passive responder QPs and live initiator QPs so none leak in the backend.
+        let passive: Vec<EndpointId> = self
+            .passive_eps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for ep_id in passive {
+            let _ = self.ctx.backend.destroy_endpoint_qps(ep_id);
+        }
+        for shard in &self.shards {
+            shard.destroy_all_endpoints();
+        }
     }
 }

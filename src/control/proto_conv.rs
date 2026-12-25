@@ -198,9 +198,15 @@ impl From<&SegmentDesc> for pb::SegmentDescMsg {
     }
 }
 
-impl From<pb::SegmentDescMsg> for SegmentDesc {
-    fn from(msg: pb::SegmentDescMsg) -> Self {
-        let mem = msg.memory.unwrap_or_default();
+impl TryFrom<pb::SegmentDescMsg> for SegmentDesc {
+    type Error = crate::error::MagnumError;
+
+    fn try_from(msg: pb::SegmentDescMsg) -> crate::error::Result<Self> {
+        let mem = msg.memory.ok_or_else(|| {
+            crate::error::MagnumError::InvalidArgument(
+                "SegmentDescMsg missing required memory field".into(),
+            )
+        })?;
         let topology = mem.topology.map(Topology::from).unwrap_or_default();
         let mut buffers: Vec<BufferDesc> = mem
             .buffers
@@ -222,23 +228,28 @@ impl From<pb::SegmentDescMsg> for SegmentDesc {
                 lkeys: Vec::new(),
                 internal: b.internal,
                 mem_type: pb::MemType::try_from(b.mem_type)
-                    .unwrap_or(pb::MemType::Host)
+                    .unwrap_or(pb::MemType::Unknown)
                     .into(),
                 gdr_registered: b.gdr_registered,
             })
             .collect();
         buffers.sort_by_key(|b| b.addr);
-        let devices = mem
-            .devices
-            .into_iter()
-            .map(|d| DeviceDesc {
+        let mut devices = Vec::with_capacity(mem.devices.len());
+        for d in mem.devices {
+            let lid = u16::try_from(d.lid).map_err(|_| {
+                crate::error::MagnumError::InvalidArgument(format!(
+                    "DeviceDescMsg lid out of u16 range: {}",
+                    d.lid
+                ))
+            })?;
+            devices.push(DeviceDesc {
                 name: d.name,
-                lid: d.lid as u16,
+                lid,
                 gid: d.gid,
-            })
-            .collect();
+            });
+        }
 
-        SegmentDesc {
+        Ok(SegmentDesc {
             name: msg.name,
             machine_id: msg.machine_id,
             memory: MemorySegmentDesc {
@@ -247,7 +258,7 @@ impl From<pb::SegmentDescMsg> for SegmentDesc {
                 rpc_server_addr: mem.rpc_server_addr,
                 devices,
             },
-        }
+        })
     }
 }
 

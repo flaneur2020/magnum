@@ -46,16 +46,25 @@ pub fn itf_as_i64(v: &Value) -> Result<i64> {
 }
 
 pub fn itf_as_u64(v: &Value) -> Result<u64> {
-    let n = itf_as_i64(v)?;
-    u64::try_from(n).map_err(|_| {
-        MagnumError::InvalidArgument(format!("expected non-negative ITF int, got {n}"))
-    })
+    if let Some(n) = v.as_u64() {
+        return Ok(n);
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(s) = obj.get("#bigint").and_then(|b| b.as_str()) {
+            return s
+                .parse::<u64>()
+                .map_err(|e| MagnumError::InvalidArgument(format!("invalid u64 #bigint {s}: {e}")));
+        }
+    }
+    Err(MagnumError::InvalidArgument(format!(
+        "expected non-negative ITF u64, got {v}"
+    )))
 }
 
 pub fn itf_as_usize(v: &Value) -> Result<usize> {
-    let n = itf_as_i64(v)?;
+    let n = itf_as_u64(v)?;
     usize::try_from(n).map_err(|_| {
-        MagnumError::InvalidArgument(format!("expected non-negative ITF int, got {n}"))
+        MagnumError::InvalidArgument(format!("ITF u64 out of usize range: {n}"))
     })
 }
 

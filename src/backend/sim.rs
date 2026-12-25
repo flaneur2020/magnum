@@ -10,7 +10,7 @@ use crate::error::{MagnumError, Result};
 use crate::memory::{MemorySpace, SimMemorySpace};
 use crate::segment::DeviceDesc;
 use crate::topology::{MemType, Topology};
-use crate::types::{EndpointId, MrHandle, NicId, OpCode};
+use crate::types::{EndpointId, MrHandle, NicId, OpCode, Permission};
 
 /// Observability counters for GPUDirect RDMA vs host RDMA activity on [`SimRdmaBackend`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -140,7 +140,7 @@ struct SimEndpoint {
 struct SimNodeState {
     devices: Vec<DeviceDesc>,
     memory: Arc<SimMemorySpace>,
-    mrs: RwLock<BTreeMap<MrHandle, RegisteredMr>>,
+    mrs: RwLock<BTreeMap<MrHandle, (RegisteredMr, Permission)>>,
     endpoints: Mutex<BTreeMap<EndpointId, SimEndpoint>>,
     shard_cqs: RwLock<BTreeMap<usize, Arc<Mutex<VecDeque<RdmaWorkCompletion>>>>>,
     faults: Mutex<SimFaultConfig>,
@@ -172,19 +172,38 @@ impl SimNodeState {
         q.lock().unwrap().push_back(wc);
     }
     fn validate_lkey(&self, addr: u64, len: u64, nic: NicId, lkey: u32) -> bool {
+        let Some(req_end) = addr.checked_add(len) else {
+            return false;
+        };
         let mrs = self.mrs.read().unwrap();
-        mrs.values().any(|mr| {
+        mrs.values().any(|(mr, _)| {
+            let Some(mr_end) = mr.addr.checked_add(mr.length) else {
+                return false;
+            };
             addr >= mr.addr
-                && addr + len <= mr.addr + mr.length
+                && req_end <= mr_end
                 && mr.lkeys.get(nic.0).copied() == Some(lkey)
         })
     }
 
-    fn validate_rkey(&self, addr: u64, len: u64, nic: NicId, rkey: u32) -> bool {
+    fn validate_rkey(&self, addr: u64, len: u64, nic: NicId, rkey: u32, opcode: OpCode) -> bool {
+        let Some(req_end) = addr.checked_add(len) else {
+            return false;
+        };
         let mrs = self.mrs.read().unwrap();
-        mrs.values().any(|mr| {
-            addr >= mr.addr
-                && addr + len <= mr.addr + mr.length
+        mrs.values().any(|(mr, perm)| {
+            let Some(mr_end) = mr.addr.checked_add(mr.length) else {
+                return false;
+            };
+            let perm_ok = match opcode {
+                OpCode::Write => *perm == Permission::GlobalReadWrite,
+                OpCode::Read => {
+                    *perm == Permission::GlobalReadOnly || *perm == Permission::GlobalReadWrite
+                }
+            };
+            perm_ok
+                && addr >= mr.addr
+                && req_end <= mr_end
                 && mr.rkeys.get(nic.0).copied() == Some(rkey)
         })
     }
@@ -235,7 +254,7 @@ impl SimRdmaBackend {
             .read()
             .unwrap()
             .values()
-            .map(|mr| (mr.addr, mr.length))
+            .map(|(mr, _)| (mr.addr, mr.length))
             .collect()
     }
 
@@ -428,13 +447,25 @@ impl SimRdmaBackend {
             return Ok(false);
         }
 
-        let peer = self.fabric.get_node(&wr.peer_segment_name)?;
-        if !peer.validate_rkey(wr.target_addr, wr.length, wr.remote_nic, wr.rkey) {
+        let peer = match self.fabric.get_node(&wr.peer_segment_name) {
+            Ok(p) => p,
+            Err(err) => {
+                self.state.push_cq(
+                    wr.shard_id,
+                    RdmaWorkCompletion {
+                        slice_id: wr.slice_id,
+                        status: WcStatus::TransportErr(err.to_string()),
+                    },
+                );
+                return Ok(false);
+            }
+        };
+        if !peer.validate_rkey(wr.target_addr, wr.length, wr.remote_nic, wr.rkey, wr.opcode) {
             self.state.push_cq(
                 wr.shard_id,
                 RdmaWorkCompletion {
                     slice_id: wr.slice_id,
-                    status: WcStatus::TransportErr("invalid rkey".into()),
+                    status: WcStatus::TransportErr("invalid rkey or permission".into()),
                 },
             );
             return Ok(false);
@@ -453,15 +484,26 @@ impl SimRdmaBackend {
             .map(MemType::is_device)
             .unwrap_or(false);
 
-        match wr.opcode {
-            OpCode::Write => {
-                let data = self.state.memory.copy_out(wr.source_addr, len)?;
-                peer.memory.copy_in(wr.target_addr, &data)?;
-            }
-            OpCode::Read => {
-                let data = peer.memory.copy_out(wr.target_addr, len)?;
-                self.state.memory.copy_in(wr.source_addr, &data)?;
-            }
+        let xfer_res = match wr.opcode {
+            OpCode::Write => self
+                .state
+                .memory
+                .copy_out(wr.source_addr, len)
+                .and_then(|data| peer.memory.copy_in(wr.target_addr, &data)),
+            OpCode::Read => peer
+                .memory
+                .copy_out(wr.target_addr, len)
+                .and_then(|data| self.state.memory.copy_in(wr.source_addr, &data)),
+        };
+        if let Err(err) = xfer_res {
+            self.state.push_cq(
+                wr.shard_id,
+                RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: WcStatus::TransportErr(err.to_string()),
+                },
+            );
+            return Ok(false);
         }
 
         if local_is_dev || peer_is_dev {
@@ -553,7 +595,11 @@ impl RdmaBackend for SimRdmaBackend {
             mem_type: spec.mem_type,
             gdr_kind,
         };
-        self.state.mrs.write().unwrap().insert(handle, mr.clone());
+        self.state
+            .mrs
+            .write()
+            .unwrap()
+            .insert(handle, (mr.clone(), spec.perm));
         Ok(mr)
     }
 

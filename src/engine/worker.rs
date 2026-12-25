@@ -123,9 +123,12 @@ impl Drop for ThreadedHandshakeDriver {
     fn drop(&mut self) {
         // Close the channel first so all pool workers wake up and exit.
         let _ = self.tx.lock().unwrap().take();
+        let cur = std::thread::current().id();
         let handles: Vec<JoinHandle<()>> = self.workers.lock().unwrap().drain(..).collect();
         for h in handles {
-            let _ = h.join();
+            if h.thread().id() != cur {
+                let _ = h.join();
+            }
         }
     }
 }

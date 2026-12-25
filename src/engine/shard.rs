@@ -47,7 +47,7 @@ pub(crate) fn encode_shard_slice_id(shard_id: usize, local_slice_id: u64) -> Sli
 
 #[inline]
 fn decode_sharded_raw(global_id: u64) -> (usize, u64) {
-    let shard_id = ((global_id >> SHARD_SHIFT) & 0x0fff) as usize;
+    let shard_id = (global_id >> SHARD_SHIFT) as usize;
     let local_id = global_id & LOCAL_ID_MASK;
     (shard_id, local_id)
 }
@@ -703,8 +703,71 @@ impl EngineShard {
             .ok_or_else(|| MagnumError::NotFound("no RDMA route available".into()))
     }
 
+    pub fn has_active_slices_for(&self, seg_id: SegmentId) -> bool {
+        let st = self.state.lock().unwrap();
+        st.machine
+            .state()
+            .queued_slices
+            .iter()
+            .chain(st.machine.state().inflight_slices.iter())
+            .any(|sid| {
+                st.machine
+                    .state()
+                    .slices
+                    .get(sid)
+                    .is_some_and(|s| s.target_segment == seg_id)
+            })
+    }
+
+    pub fn remove_peer_segment(&self, seg_id: SegmentId) {
+        let mut st = self.state.lock().unwrap();
+        st.machine.remove_peer_rails(seg_id);
+    }
+
+    pub fn destroy_all_endpoints(&self) {
+        let ep_ids: Vec<EndpointId> = {
+            let st = self.state.lock().unwrap();
+            st.machine
+                .state()
+                .endpoints
+                .keys()
+                .map(|&ep_id| LocalEndpointId(ep_id).to_backend(self.shard_id))
+                .collect()
+        };
+        for backend_ep_id in ep_ids {
+            let _ = self.ctx.backend.destroy_endpoint_qps(backend_ep_id);
+        }
+    }
+
+    fn fail_unposted_slice(&self, slice_id: SliceId) {
+        let now_ns = self.ctx.clock.now_ns();
+        let (terminated_slice, effects) = {
+            let mut st = self.state.lock().unwrap();
+            match st.machine.step(EngineAction::CompleteSliceErr {
+                slice_id,
+                is_flush: false,
+                now_ns,
+            }) {
+                Ok(out) => (out.terminated_slice, out.effects),
+                Err(_) => return,
+            }
+        };
+        if let Some((addr, len)) = terminated_slice {
+            self.ctx.registry.unpin_slice(addr, len);
+        }
+        for eff in effects {
+            if let EngineEffect::ResetEndpointQps { ep_id } = eff {
+                let _ = self
+                    .ctx
+                    .backend
+                    .reset_endpoint_qps(LocalEndpointId(ep_id).to_backend(self.shard_id));
+            }
+        }
+    }
+
     fn execute_effects(&self, effects: Vec<EngineEffect>) -> Result<()> {
         let shard_id = self.shard_id;
+        let mut first_err: Option<MagnumError> = None;
         for effect in effects {
             match effect {
                 EngineEffect::InitiateHandshake { ep_id, path } => {
@@ -721,61 +784,77 @@ impl EngineShard {
                     target_addr,
                     length,
                 } => {
-                    let path = {
-                        let st = self.state.lock().unwrap();
-                        st.machine
-                            .state()
-                            .endpoints
-                            .get(&ep_id)
-                            .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?
-                            .path
-                    };
-                    let local_seg = self.ctx.segments.local();
-                    let remote_seg = self.ctx.segments.get(target_segment)?;
-                    let lkey = local_seg
-                        .find_buffer(source_addr, length)
-                        .and_then(|b| b.lkey_for(path.local_nic))
-                        .ok_or_else(|| {
-                            MagnumError::NotFound(format!(
-                                "lkey for {source_addr:#x} len={length}"
-                            ))
-                        })?;
-                    let rkey = remote_seg
-                        .find_buffer(target_addr, length)
-                        .and_then(|b| b.rkey_for(path.remote_nic))
-                        .ok_or_else(|| {
-                            MagnumError::NotFound(format!(
-                                "rkey for {target_addr:#x} len={length}"
-                            ))
-                        })?;
+                    let post_res = (|| -> Result<()> {
+                        let path = {
+                            let st = self.state.lock().unwrap();
+                            st.machine
+                                .state()
+                                .endpoints
+                                .get(&ep_id)
+                                .ok_or_else(|| {
+                                    MagnumError::NotFound(format!("endpoint {ep_id:?}"))
+                                })?
+                                .path
+                        };
+                        let local_seg = self.ctx.segments.local();
+                        let remote_seg = self.ctx.segments.get(target_segment)?;
+                        let lkey = local_seg
+                            .find_buffer(source_addr, length)
+                            .and_then(|b| b.lkey_for(path.local_nic))
+                            .ok_or_else(|| {
+                                MagnumError::NotFound(format!(
+                                    "lkey for {source_addr:#x} len={length}"
+                                ))
+                            })?;
+                        let rkey = remote_seg
+                            .find_buffer(target_addr, length)
+                            .and_then(|b| b.rkey_for(path.remote_nic))
+                            .ok_or_else(|| {
+                                MagnumError::NotFound(format!(
+                                    "rkey for {target_addr:#x} len={length}"
+                                ))
+                            })?;
 
-                    self.ctx.backend.post_rdma(RdmaWr {
-                        shard_id,
-                        slice_id: LocalSliceId(slice_id).to_backend(shard_id),
-                        ep_id: LocalEndpointId(ep_id).to_backend(shard_id),
-                        qp_index,
-                        opcode,
-                        local_nic: path.local_nic,
-                        source_addr,
-                        lkey,
-                        peer_segment_name: remote_seg.name.clone(),
-                        remote_nic: path.remote_nic,
-                        target_addr,
-                        rkey,
-                        length,
-                    })?;
+                        self.ctx.backend.post_rdma(RdmaWr {
+                            shard_id,
+                            slice_id: LocalSliceId(slice_id).to_backend(shard_id),
+                            ep_id: LocalEndpointId(ep_id).to_backend(shard_id),
+                            qp_index,
+                            opcode,
+                            local_nic: path.local_nic,
+                            source_addr,
+                            lkey,
+                            peer_segment_name: remote_seg.name.clone(),
+                            remote_nic: path.remote_nic,
+                            target_addr,
+                            rkey,
+                            length,
+                        })
+                    })();
+                    if let Err(err) = post_res {
+                        self.fail_unposted_slice(slice_id);
+                        Self::record_err(&mut first_err, err);
+                    }
                 }
 
                 EngineEffect::ResetEndpointQps { ep_id } => {
-                    self.ctx
+                    if let Err(err) = self
+                        .ctx
                         .backend
-                        .reset_endpoint_qps(LocalEndpointId(ep_id).to_backend(shard_id))?;
+                        .reset_endpoint_qps(LocalEndpointId(ep_id).to_backend(shard_id))
+                    {
+                        Self::record_err(&mut first_err, err);
+                    }
                 }
 
                 EngineEffect::DestroyEndpoint { ep_id } => {
-                    self.ctx
+                    if let Err(err) = self
+                        .ctx
                         .backend
-                        .destroy_endpoint_qps(LocalEndpointId(ep_id).to_backend(shard_id))?;
+                        .destroy_endpoint_qps(LocalEndpointId(ep_id).to_backend(shard_id))
+                    {
+                        Self::record_err(&mut first_err, err);
+                    }
                 }
 
                 EngineEffect::SendNotification {
@@ -783,38 +862,51 @@ impl EngineShard {
                     notification,
                     ..
                 } => {
-                    let seg = self.ctx.segments.get(target_segment)?;
-                    self.ctx
-                        .control
-                        .send_notify(&seg.memory.rpc_server_addr, notification)?;
+                    let res = self.ctx.segments.get(target_segment).and_then(|seg| {
+                        self.ctx
+                            .control
+                            .send_notify(&seg.memory.rpc_server_addr, notification)
+                    });
+                    if let Err(err) = res {
+                        Self::record_err(&mut first_err, err);
+                    }
                 }
             }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn spawn_handshake(&self, local_ep_id: LocalEndpointId, path: PostPath) {
         let backend_ep_id = local_ep_id.to_backend(self.shard_id);
         let tx = self.handshake_tx.clone();
         let driver = Arc::clone(&self.ctx.handshake_driver);
-        let ctx = Arc::clone(&self.ctx);
-        let num_qps = ctx.params.endpoint.qp_mul_factor.max(1);
+        // Capture individual fields (NOT `Arc<ShardContext>`) to avoid a strong
+        // `HandshakeDriver -> Task -> ShardContext -> HandshakeDriver` reference cycle.
+        let backend = Arc::clone(&self.ctx.backend);
+        let topology = self.ctx.topology.clone();
+        let segments = Arc::clone(&self.ctx.segments);
+        let control = Arc::clone(&self.ctx.control);
+        let segment_name = self.ctx.segment_name.clone();
+        let num_qps = self.ctx.params.endpoint.qp_mul_factor.max(1);
 
         let tx_err = self.handshake_tx.clone();
         if let Err(err) = driver.drive(Box::new(move || {
+            let mut created_qps = false;
             let res = (|| -> Result<()> {
                 let (local_qp_nums, local_notify_qp) =
-                    ctx.backend
-                        .create_endpoint_qps(backend_ep_id, path.local_nic, num_qps)?;
+                    backend.create_endpoint_qps(backend_ep_id, path.local_nic, num_qps)?;
+                created_qps = true;
 
-                let local_nic_name = ctx
-                    .topology
+                let local_nic_name = topology
                     .get_nic(path.local_nic)
                     .ok_or_else(|| MagnumError::NotFound(format!("nic {:?}", path.local_nic)))?
                     .name
                     .clone();
 
-                let target_seg = ctx.segments.get(path.remote_segment)?;
+                let target_seg = segments.get(path.remote_segment)?;
                 let peer_nic_name = target_seg
                     .memory
                     .topology
@@ -827,7 +919,7 @@ impl EngineShard {
                     (local_qp_nums, local_notify_qp)
                 } else {
                     let req = BootstrapDesc {
-                        local_segment_name: ctx.segment_name.clone(),
+                        local_segment_name: segment_name.clone(),
                         local_nic_name,
                         peer_segment_name: target_seg.name.clone(),
                         peer_nic_name: peer_nic_name.clone(),
@@ -835,16 +927,14 @@ impl EngineShard {
                         notify_qp_num: local_notify_qp,
                         reply_msg: String::new(),
                     };
-                    let reply = ctx
-                        .control
-                        .bootstrap_rdma(&target_seg.memory.rpc_server_addr, req)?;
+                    let reply = control.bootstrap_rdma(&target_seg.memory.rpc_server_addr, req)?;
                     if !reply.reply_msg.is_empty() {
                         return Err(MagnumError::ControlPlane(reply.reply_msg));
                     }
                     (reply.qp_nums, reply.notify_qp_num)
                 };
 
-                ctx.backend.connect_endpoint_qps(
+                backend.connect_endpoint_qps(
                     backend_ep_id,
                     &target_seg.name,
                     &peer_nic_name,
@@ -853,7 +943,10 @@ impl EngineShard {
                 )?;
                 Ok(())
             })();
-            let _ = tx.send((local_ep_id, res));
+            if tx.send((local_ep_id, res)).is_err() && created_qps {
+                // Engine dropped while handshake was in flight: destroy QPs so they don't leak.
+                let _ = backend.destroy_endpoint_qps(backend_ep_id);
+            }
         })) {
             // Non-blocking backpressure: report immediate failure so EndpointConnectFailed
             // cleans up the endpoint on the next poll without stalling `poll_work`.

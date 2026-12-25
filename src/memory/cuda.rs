@@ -284,7 +284,7 @@ impl CudaMemorySpace {
 
 impl Drop for CudaMemorySpace {
     fn drop(&mut self) {
-        let allocs = std::mem::take(&mut *self.allocs.write().unwrap());
+        let allocs = std::mem::take(&mut *self.allocs.write().unwrap_or_else(|e| e.into_inner()));
         for (addr, entry) in allocs {
             if let CudaOrHostAlloc::Cuda { device_id, .. } = entry {
                 if self.set_device_ctx(device_id).is_ok() {
@@ -294,7 +294,7 @@ impl Drop for CudaMemorySpace {
                 }
             }
         }
-        let ctxs = std::mem::take(&mut *self.contexts.lock().unwrap());
+        let ctxs = std::mem::take(&mut *self.contexts.lock().unwrap_or_else(|e| e.into_inner()));
         for (_, (dev, _)) in ctxs {
             unsafe {
                 (self.loader.cu_device_primary_ctx_release)(dev);
@@ -379,7 +379,20 @@ impl MemorySpace for CudaMemorySpace {
                 buf[off..off + len].copy_from_slice(data);
                 Ok(())
             }
-            CudaOrHostAlloc::Cuda { .. } => unreachable!("handled under read lock"),
+            CudaOrHostAlloc::Cuda { device_id, .. } => {
+                // Buffer may have been freed and reallocated as CUDA between releasing
+                // the read lock and acquiring the write lock.
+                self.set_device_ctx(*device_id)?;
+                let rc = unsafe {
+                    (self.loader.cu_memcpy_htod)(target, data.as_ptr() as *const c_void, len)
+                };
+                if rc != CUDA_SUCCESS {
+                    return Err(MagnumError::Transport(format!(
+                        "cuMemcpyHtoD_v2 failed: {rc}"
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -428,13 +441,59 @@ impl MemorySpace for CudaMemorySpace {
         let pinned = self.pin_copy_regions(src_addr, dst_addr, len)?;
 
         match (pinned.src_dev, pinned.dst_dev) {
-            (Some(dev), None) => {
-                self.set_device_ctx(dev)?;
+            (Some(_), None) => {
+                // Upgrade from read lock to exclusive write lock before mutating host memory
+                // via `cuMemcpyDtoH_v2` so concurrent readers cannot observe a data race (UB).
+                drop(pinned);
+                let len_u64 = len as u64;
+                let mut allocs = self.allocs.write().unwrap();
+                let src_dev = match find_containing_entry(
+                    &allocs,
+                    src_addr,
+                    len_u64,
+                    CudaOrHostAlloc::len_u64,
+                ) {
+                    Some((_, CudaOrHostAlloc::Cuda { device_id, .. })) => *device_id,
+                    Some(_) => {
+                        return Err(MagnumError::InvalidState(
+                            "expected CUDA source buffer".into(),
+                        ));
+                    }
+                    None => {
+                        return Err(MagnumError::NotFound(format!(
+                            "source buffer out of bounds: addr={src_addr:#x}, len={len}"
+                        )));
+                    }
+                };
+                let (dst_base, dst_entry) = find_containing_entry_mut(
+                    &mut allocs,
+                    dst_addr,
+                    len_u64,
+                    CudaOrHostAlloc::len_u64,
+                )
+                .ok_or_else(|| {
+                    MagnumError::NotFound(format!(
+                        "destination buffer out of bounds: addr={dst_addr:#x}, len={len}"
+                    ))
+                })?;
+                let CudaOrHostAlloc::Host { buf, .. } = dst_entry else {
+                    return Err(MagnumError::InvalidState(
+                        "expected host destination buffer".into(),
+                    ));
+                };
+                let off = (dst_addr - dst_base) as usize;
+                self.set_device_ctx(src_dev)?;
                 let rc = unsafe {
-                    (self.loader.cu_memcpy_dtoh)(dst_addr as *mut c_void, src_addr, len)
+                    (self.loader.cu_memcpy_dtoh)(
+                        buf[off..off + len].as_mut_ptr() as *mut c_void,
+                        src_addr,
+                        len,
+                    )
                 };
                 if rc != CUDA_SUCCESS {
-                    return Err(MagnumError::Transport(format!("cuMemcpyDtoH_v2 failed: {rc}")));
+                    return Err(MagnumError::Transport(format!(
+                        "cuMemcpyDtoH_v2 failed: {rc}"
+                    )));
                 }
                 Ok(())
             }
@@ -448,13 +507,48 @@ impl MemorySpace for CudaMemorySpace {
                 }
                 Ok(())
             }
-            (Some(dev), Some(_)) => {
-                self.set_device_ctx(dev)?;
-                let rc = unsafe { (self.loader.cu_memcpy_dtod)(dst_addr, src_addr, len) };
-                if rc != CUDA_SUCCESS {
-                    return Err(MagnumError::Transport(format!("cuMemcpyDtoD_v2 failed: {rc}")));
+            (Some(src_dev), Some(dst_dev)) => {
+                if src_dev == dst_dev {
+                    self.set_device_ctx(src_dev)?;
+                    let rc = unsafe { (self.loader.cu_memcpy_dtod)(dst_addr, src_addr, len) };
+                    if rc != CUDA_SUCCESS {
+                        return Err(MagnumError::Transport(format!(
+                            "cuMemcpyDtoD_v2 failed: {rc}"
+                        )));
+                    }
+                    Ok(())
+                } else {
+                    // Cross-device D2D copy: stage via host bounce buffer so we never call
+                    // single-context `cuMemcpyDtoD_v2` across distinct CUDA contexts.
+                    let mut bounce = vec![0u8; len];
+                    self.set_device_ctx(src_dev)?;
+                    let rc1 = unsafe {
+                        (self.loader.cu_memcpy_dtoh)(
+                            bounce.as_mut_ptr() as *mut c_void,
+                            src_addr,
+                            len,
+                        )
+                    };
+                    if rc1 != CUDA_SUCCESS {
+                        return Err(MagnumError::Transport(format!(
+                            "cross-GPU D2H stage failed: {rc1}"
+                        )));
+                    }
+                    self.set_device_ctx(dst_dev)?;
+                    let rc2 = unsafe {
+                        (self.loader.cu_memcpy_htod)(
+                            dst_addr,
+                            bounce.as_ptr() as *const c_void,
+                            len,
+                        )
+                    };
+                    if rc2 != CUDA_SUCCESS {
+                        return Err(MagnumError::Transport(format!(
+                            "cross-GPU H2D stage failed: {rc2}"
+                        )));
+                    }
+                    Ok(())
                 }
-                Ok(())
             }
             (None, None) => {
                 // Upgrade from read lock to exclusive write lock before mutating host memory

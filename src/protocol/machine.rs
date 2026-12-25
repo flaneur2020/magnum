@@ -69,6 +69,11 @@ impl ProtocolMachine {
             .load_default_preserving(local, remote);
     }
 
+    /// Remove per-peer rail state when a remote segment is closed.
+    pub fn remove_peer_rails(&mut self, remote_segment: SegmentId) {
+        self.state.peer_rails.remove(&remote_segment);
+    }
+
     /// Pure read-only route selection combining `DeviceQuota` and per-peer `RailMonitor`.
     /// Does NOT mutate quota; quota is debited atomically in `ScheduleSlice`.
     pub fn select_route(
@@ -132,9 +137,13 @@ impl ProtocolMachine {
             return None;
         }
         let num_qps = ep.qp_wr_depth.len();
+        if num_qps == 0 {
+            return None;
+        }
         let max_wr = self.state.config.max_qp_wr;
+        let start = start_qp % num_qps;
         (0..num_qps)
-            .map(|i| (start_qp + i) % num_qps)
+            .map(|i| (start + i) % num_qps)
             .find(|&q| ep.qp_wr_depth[q] < max_wr)
     }
 
@@ -306,19 +315,23 @@ impl ProtocolMachine {
         now_ns: TimestampNs,
         out: &mut StepOutcome,
     ) -> Result<()> {
-        self.advance_clock(now_ns);
-        let (current_len, max_size) = {
+        let (current_len, max_size, has_notif) = {
             let b = self
                 .state
                 .batches
                 .get(&batch_id)
                 .ok_or_else(|| MagnumError::NotFound(format!("batch {batch_id:?}")))?;
-            (b.task_ids.len(), b.max_size)
+            (b.task_ids.len(), b.max_size, b.notification.is_some())
         };
         if current_len + requests.len() > max_size {
             return Err(MagnumError::InvalidArgument(format!(
                 "batch capacity {max_size} exceeded by {}",
                 current_len + requests.len()
+            )));
+        }
+        if notification.is_some() && has_notif {
+            return Err(MagnumError::InvalidState(format!(
+                "batch {batch_id:?} already has a notification attached"
             )));
         }
 
@@ -333,6 +346,8 @@ impl ProtocolMachine {
                 )));
             }
         }
+
+        self.advance_clock(now_ns);
 
         let block_size = self.state.config.block_size.max(1);
         let mut created_task_ids = Vec::with_capacity(requests.len());
@@ -455,7 +470,6 @@ impl ProtocolMachine {
         now_ns: TimestampNs,
         out: &mut StepOutcome,
     ) -> Result<()> {
-        self.advance_clock(now_ns);
         let path = {
             let ep = self
                 .state
@@ -471,6 +485,7 @@ impl ProtocolMachine {
             ep.status = EndpointStatus::Reset;
             ep.path
         };
+        self.advance_clock(now_ns);
         self.state.sieve.remove_by_id(ep_id);
         let now = self.state.now_ns;
         self.state
@@ -488,8 +503,7 @@ impl ProtocolMachine {
         now_ns: TimestampNs,
         out: &mut StepOutcome,
     ) -> Result<()> {
-        self.advance_clock(now_ns);
-        let slice_len = {
+        let (slice_len, target_segment) = {
             let slice = self
                 .state
                 .slices
@@ -501,7 +515,7 @@ impl ProtocolMachine {
                     slice.state
                 )));
             }
-            slice.length
+            (slice.length, slice.target_segment)
         };
 
         let (ep_path, qp_full) = {
@@ -516,6 +530,12 @@ impl ProtocolMachine {
                     ep.status
                 )));
             }
+            if ep.path.remote_segment != target_segment {
+                return Err(MagnumError::InvalidArgument(format!(
+                    "endpoint {ep_id:?} targets {:?}, cannot schedule slice for {:?}",
+                    ep.path.remote_segment, target_segment
+                )));
+            }
             if qp_index >= ep.qp_wr_depth.len() {
                 return Err(MagnumError::InvalidArgument(format!(
                     "qp_index {qp_index} out of range {}",
@@ -524,6 +544,8 @@ impl ProtocolMachine {
             }
             (ep.path, ep.qp_wr_depth[qp_index] >= self.state.config.max_qp_wr)
         };
+
+        self.advance_clock(now_ns);
 
         // Backpressure is a normal outcome, not an error.
         if qp_full {
@@ -584,7 +606,7 @@ impl ProtocolMachine {
         let task_id = slice.task_id;
         let length = slice.length;
         let latency_sec =
-            record_latency.then(|| (self.state.now_ns.saturating_sub(slice.enqueue_ts) as f64) / 1e9);
+            record_latency.then(|| (self.state.now_ns.saturating_sub(slice.submit_ts) as f64) / 1e9);
 
         let (path, should_reset_ep) = {
             let ep = self
@@ -622,6 +644,9 @@ impl ProtocolMachine {
         now_ns: TimestampNs,
         out: &mut StepOutcome,
     ) -> Result<()> {
+        if !self.state.slices.contains_key(&slice_id) {
+            return Err(MagnumError::NotFound(format!("slice {slice_id:?}")));
+        }
         self.advance_clock(now_ns);
         let Some((task_id, length, _)) = self.release_inflight_slice(
             slice_id,
@@ -651,6 +676,9 @@ impl ProtocolMachine {
         now_ns: TimestampNs,
         out: &mut StepOutcome,
     ) -> Result<()> {
+        if !self.state.slices.contains_key(&slice_id) {
+            return Err(MagnumError::NotFound(format!("slice {slice_id:?}")));
+        }
         self.advance_clock(now_ns);
         let Some((task_id, _, path)) = self.release_inflight_slice(
             slice_id,
@@ -689,7 +717,7 @@ impl ProtocolMachine {
         now_ns: TimestampNs,
         out: &mut StepOutcome,
     ) -> Result<()> {
-        self.advance_clock(now_ns);
+        let effective_now = now_ns.max(self.state.now_ns);
         {
             let slice = self
                 .state
@@ -697,9 +725,10 @@ impl ProtocolMachine {
                 .get(&slice_id)
                 .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
             if !matches!(slice.state, SliceState::Inflight { .. }) {
+                self.advance_clock(now_ns);
                 return Ok(());
             }
-            if self.state.now_ns.saturating_sub(slice.enqueue_ts)
+            if effective_now.saturating_sub(slice.enqueue_ts)
                 < self.state.config.slice_timeout_ns
             {
                 return Err(MagnumError::InvalidState(
@@ -707,6 +736,7 @@ impl ProtocolMachine {
                 ));
             }
         }
+        self.advance_clock(now_ns);
 
         let Some((task_id, _, path)) = self.release_inflight_slice(
             slice_id,
@@ -756,7 +786,6 @@ impl ProtocolMachine {
         now_ns: TimestampNs,
         out: &mut StepOutcome,
     ) -> Result<()> {
-        self.advance_clock(now_ns);
         let ep = self
             .state
             .endpoints
@@ -769,8 +798,12 @@ impl ProtocolMachine {
             )));
         }
         let path = ep.path;
-        if ep.status != EndpointStatus::Reset {
+        let was_reset = ep.status == EndpointStatus::Reset;
+        if !was_reset {
             ep.status = EndpointStatus::Reset;
+        }
+        self.advance_clock(now_ns);
+        if !was_reset {
             self.state.sieve.remove_by_id(ep_id);
             let now = self.state.now_ns;
             self.state
@@ -933,7 +966,7 @@ impl ProtocolMachine {
                 .tasks
                 .get(&tid)
                 .ok_or_else(|| MagnumError::NotFound(format!("task {tid:?}")))?;
-            total_bytes += task.transferred_bytes;
+            total_bytes = total_bytes.saturating_add(task.transferred_bytes);
             match task.status {
                 TransferStatus::Completed => {}
                 TransferStatus::Initial | TransferStatus::Pending => any_pending = true,
@@ -1020,7 +1053,8 @@ impl ProtocolMachine {
                             slice.id, ep_id
                         ))
                     })?;
-                    *actual_nic_bytes.entry(ep.path.local_nic).or_insert(0) += slice.length;
+                    let entry = actual_nic_bytes.entry(ep.path.local_nic).or_insert(0);
+                    *entry = entry.saturating_add(slice.length);
                 }
                 _ => {}
             }

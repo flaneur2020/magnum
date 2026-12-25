@@ -212,8 +212,12 @@ impl Topology {
     }
 
     /// Return all valid candidate RDMA NICs for a memory location ordered by priority tier.
-    /// Filters out any out-of-bounds or non-RDMA NIC IDs (e.g. from untrusted remote topologies).
+    /// Filters out any out-of-bounds, non-RDMA, or (when `!allow_cross_numa`) cross-NUMA NIC IDs
+    /// (e.g. from untrusted remote topologies).
     pub fn preferred_nics(&self, location: &str, allow_cross_numa: bool) -> Vec<NicId> {
+        if location == WILDCARD_LOCATION {
+            return self.rdma_nic_ids();
+        }
         if let Some(mem) = self.get_mem_by_name(location) {
             let mut out = Vec::new();
             let max_tier = if allow_cross_numa {
@@ -226,7 +230,10 @@ impl Topology {
                     let is_valid_rdma = self
                         .nic_list
                         .get(nic.0)
-                        .map(|n| n.nic_type == NicType::Rdma)
+                        .map(|n| {
+                            n.nic_type == NicType::Rdma
+                                && (allow_cross_numa || n.numa_node == mem.numa_node)
+                        })
                         .unwrap_or(false);
                     if is_valid_rdma && !out.contains(&nic) {
                         out.push(nic);

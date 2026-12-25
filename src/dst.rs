@@ -163,6 +163,33 @@ pub struct SimWorld {
 
 impl SimWorld {
     pub fn new(cfg: DstConfig) -> Result<Self> {
+        if cfg.num_nodes < 2 {
+            return Err(MagnumError::InvalidArgument(format!(
+                "DstConfig::num_nodes must be >= 2, got {}",
+                cfg.num_nodes
+            )));
+        }
+        if cfg.nics_per_node == 0 {
+            return Err(MagnumError::InvalidArgument(
+                "DstConfig::nics_per_node must be >= 1".into(),
+            ));
+        }
+        if cfg.block_size == 0 {
+            return Err(MagnumError::InvalidArgument(
+                "DstConfig::block_size must be >= 1".into(),
+            ));
+        }
+        let slot_size = cfg
+            .block_size
+            .checked_mul(2)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| {
+                MagnumError::InvalidArgument(format!(
+                    "DstConfig::block_size overflow: {}",
+                    cfg.block_size
+                ))
+            })?;
+
         let fabric = SimRdmaFabric::new();
         let control_fabric = InMemoryControlFabric::new();
         let clock = Arc::new(VirtualClock::new(1_000));
@@ -182,12 +209,11 @@ impl SimWorld {
         params.gdr_mode = GdrMode::Auto;
 
         let num_slots = 16;
-        let slot_size = (cfg.block_size * 2) as usize;
         let mut nodes = Vec::with_capacity(cfg.num_nodes);
 
         for i in 0..cfg.num_nodes {
             let name = format!("dst-node-{i}");
-            let topo = Topology::synthetic_gpu(2, 1, 2, 100);
+            let topo = Topology::synthetic_gpu(cfg.nics_per_node, 1, 2, 100);
             let backend = fabric.attach_node(name.clone(), &topo);
             backend.set_sharded_cq(cfg.sharded_cq);
             // Heterogeneous GDR capabilities across nodes:

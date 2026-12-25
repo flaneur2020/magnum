@@ -170,6 +170,12 @@ impl GrpcControlPlane {
         handle: Handle,
         directory: Arc<dyn PeerDirectory>,
     ) -> Result<Arc<Self>> {
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return Err(MagnumError::InvalidArgument(
+                "GrpcControlPlane::start_with requires a multi-threaded Tokio runtime handle"
+                    .into(),
+            ));
+        }
         Self::start_inner(bind_addr, None, handle, directory)
     }
 
@@ -250,18 +256,30 @@ impl GrpcControlPlane {
         Ok(self.channels.write().unwrap().insert(uri, ch))
     }
 
-    fn run_blocking<F: std::future::Future>(&self, fut: F) -> F::Output {
+    fn run_blocking<F>(&self, fut: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
         run_blocking_on(&self.handle, fut)
     }
 }
 
-/// Safely execute a future synchronously on `handle`, using `block_in_place`
-/// when called from inside an active Tokio runtime thread so it never panics.
-fn run_blocking_on<F: std::future::Future>(handle: &Handle, fut: F) -> F::Output {
-    if Handle::try_current().is_ok() {
-        tokio::task::block_in_place(|| handle.block_on(fut))
-    } else {
-        handle.block_on(fut)
+/// Safely execute a future synchronously on `handle`:
+/// - outside Tokio: direct `handle.block_on(fut)`
+/// - on a multi-threaded Tokio worker: `tokio::task::block_in_place`
+/// - on a `current_thread` Tokio runtime: scoped OS thread so `block_in_place` never panics
+fn run_blocking_on<F>(handle: &Handle, fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    match Handle::try_current() {
+        Err(_) => handle.block_on(fut),
+        Ok(cur) if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        Ok(_) => std::thread::scope(|s| s.spawn(|| handle.block_on(fut)).join().unwrap()),
     }
 }
 
@@ -301,7 +319,14 @@ impl ControlPlane for GrpcControlPlane {
         let resp = self
             .run_blocking(client.get_segment_desc(pb::GetSegmentDescRequest {}))
             .map_err(status_to_magnum_err)?;
-        Ok(SegmentDesc::from(resp.into_inner()))
+        let desc = SegmentDesc::try_from(resp.into_inner())?;
+        if desc.name != segment_name {
+            return Err(MagnumError::InvalidArgument(format!(
+                "fetched segment name mismatch: requested '{segment_name}', got '{}'",
+                desc.name
+            )));
+        }
+        Ok(desc)
     }
 
     fn register_bootstrap_handler(&self, handler: BootstrapHandler) {

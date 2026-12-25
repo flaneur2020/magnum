@@ -172,40 +172,62 @@ impl MemorySpace for SimMemorySpace {
             }
         }
         const CHUNK: usize = 64 * 1024;
-        let mut scratch = [0u8; CHUNK];
-        let mut offset = 0usize;
+        let len_u64 = len as u64;
         let mut bufs = self.buffers.write().unwrap();
 
-        while offset < len {
-            let step = (len - offset).min(CHUNK);
+        // Validate full source and destination ranges upfront so out-of-bounds copies
+        // fail atomically with zero partial mutation (and len == 0 still validates addresses).
+        if find_containing_entry(&bufs, src_addr, len_u64, |b| b.data.len() as u64).is_none() {
+            return Err(MagnumError::NotFound(format!(
+                "source buffer out of bounds: addr={src_addr:#x}, len={len}"
+            )));
+        }
+        if find_containing_entry(&bufs, dst_addr, len_u64, |b| b.data.len() as u64).is_none() {
+            return Err(MagnumError::NotFound(format!(
+                "destination buffer out of bounds: addr={dst_addr:#x}, len={len}"
+            )));
+        }
+        if len == 0 || src_addr == dst_addr {
+            return Ok(());
+        }
+
+        // Preserve exact `memmove` semantics: if [src, src+len) overlaps [dst, dst+len) with
+        // src < dst, copy chunks backward from the end so source bytes are never overwritten
+        // before being read.
+        let copy_backward = src_addr < dst_addr && dst_addr < src_addr.saturating_add(len_u64);
+        let mut scratch = [0u8; CHUNK];
+        let mut remaining = len;
+        let mut fwd_offset = 0usize;
+
+        while remaining > 0 {
+            let step = remaining.min(CHUNK);
+            let offset = if copy_backward {
+                remaining - step
+            } else {
+                fwd_offset
+            };
             let s_addr = src_addr + offset as u64;
             let d_addr = dst_addr + offset as u64;
             {
-                let Some((base, s_buf)) =
+                let (base, s_buf) =
                     find_containing_entry(&bufs, s_addr, step as u64, |b| b.data.len() as u64)
-                else {
-                    return Err(MagnumError::NotFound(format!(
-                        "source buffer out of bounds: addr={s_addr:#x}, len={step}"
-                    )));
-                };
+                        .expect("validated upfront");
                 let s_off = (s_addr - base) as usize;
                 scratch[..step].copy_from_slice(&s_buf.data[s_off..s_off + step]);
             }
             {
-                let Some((base, d_buf)) = find_containing_entry_mut(
+                let (base, d_buf) = find_containing_entry_mut(
                     &mut bufs,
                     d_addr,
                     step as u64,
                     |b| b.data.len() as u64,
-                ) else {
-                    return Err(MagnumError::NotFound(format!(
-                        "destination buffer out of bounds: addr={d_addr:#x}, len={step}"
-                    )));
-                };
+                )
+                .expect("validated upfront");
                 let d_off = (d_addr - base) as usize;
                 d_buf.data[d_off..d_off + step].copy_from_slice(&scratch[..step]);
             }
-            offset += step;
+            remaining -= step;
+            fwd_offset += step;
         }
         Ok(())
     }

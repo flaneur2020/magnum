@@ -90,9 +90,14 @@ impl DeviceQuota {
         } else {
             1.0
         };
+        let safe_beta0 = if d.beta0.is_finite() && d.beta0 >= 0.0 {
+            d.beta0
+        } else {
+            0.0
+        };
         let bytes_per_sec = (safe_bw * 1e9) / 8.0;
         let queued = d.active_bytes.saturating_add(length) as f64;
-        Some(d.beta0 + queued / bytes_per_sec)
+        Some(safe_beta0 + queued / bytes_per_sec)
     }
 
     /// Pure read-only NIC selection: chooses the candidate NIC with lowest predicted time.
@@ -129,10 +134,20 @@ impl DeviceQuota {
                     } else {
                         1.0
                     };
+                    let alpha = if self.alpha.is_finite() {
+                        self.alpha.clamp(0.0, 1.0)
+                    } else {
+                        0.05
+                    };
+                    let prev_beta0 = if d.beta0.is_finite() && d.beta0 >= 0.0 {
+                        d.beta0
+                    } else {
+                        0.0
+                    };
                     let bytes_per_sec = (safe_bw * 1e9) / 8.0;
                     let ideal = (length as f64) / bytes_per_sec;
                     let overhead = (obs - ideal).max(0.0);
-                    d.beta0 = (1.0 - self.alpha) * d.beta0 + self.alpha * overhead;
+                    d.beta0 = (1.0 - alpha) * prev_beta0 + alpha * overhead;
                 }
             }
         }

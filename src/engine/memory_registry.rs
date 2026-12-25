@@ -32,8 +32,26 @@ struct RegisteredBufferMeta {
     staging_location: Option<String>,
     /// Serializes concurrent `unregister` calls on the same address across the HCA deregister call.
     unregistering: bool,
+    /// True while `commit_registration` is publishing the segment to the control plane;
+    /// prevents transfers or concurrent `unregister` from observing an uncommitted MR.
+    publishing: bool,
     /// Number of non-terminal (`Queued` or `Inflight`) transfer slices currently referencing this buffer.
     active_pins: usize,
+}
+
+/// RAII guard holding temporary buffer pins acquired in [`MemoryRegistry::prepare_transfer_requests`]
+/// until `shard.submit_transfer` installs per-slice pins (closing the TOCTOU window with `unregister`/`free`).
+pub(crate) struct RequestPinGuard<'a> {
+    registry: &'a MemoryRegistry,
+    pins: Vec<(u64, u64)>,
+}
+
+impl Drop for RequestPinGuard<'_> {
+    fn drop(&mut self) {
+        for (addr, len) in self.pins.drain(..) {
+            self.registry.unpin_slice(addr, len);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -188,6 +206,11 @@ impl MemoryRegistry {
                 "cannot register zero-length memory region".into(),
             ));
         }
+        if addr.checked_add(length).is_none() {
+            return Err(MagnumError::InvalidArgument(format!(
+                "buffer address + length overflow: addr={addr:#x}, length={length}"
+            )));
+        }
         {
             let st = self.state.lock().unwrap();
             if has_overlapping_range(&st.registered, addr, length) {
@@ -259,6 +282,11 @@ impl MemoryRegistry {
                     meta.active_pins
                 )));
             }
+            if meta.publishing {
+                return Err(MagnumError::Busy(format!(
+                    "registration publication still in progress for buffer at {addr:#x}"
+                )));
+            }
             if meta.unregistering {
                 return Err(MagnumError::Busy(format!(
                     "unregister already in progress for buffer at {addr:#x}"
@@ -301,16 +329,22 @@ impl MemoryRegistry {
     }
 
     /// Validate ALL local/remote buffer bounds and remote GDR capability first,
+    /// acquire temporary request pins (closing the TOCTOU window with `unregister`/`free`),
     /// and only then perform D2H staging copies for Writes so a failed validation
     /// on request `i+1` never leaves request `i`'s staging buffer partially mutated.
     pub fn prepare_transfer_requests(
         &self,
         requests: Vec<TransferRequest>,
-    ) -> Result<Vec<TransferRequest>> {
+    ) -> Result<(Vec<TransferRequest>, RequestPinGuard<'_>)> {
         let local_seg = self.segments.local();
         let mut staging_targets: Vec<Option<u64>> = Vec::with_capacity(requests.len());
+        let mut pin_guard = RequestPinGuard {
+            registry: self,
+            pins: Vec::with_capacity(requests.len()),
+        };
 
-        // Phase 1: Validate every request before performing any side-effecting D2H copies.
+        // Phase 1: Validate every request and pin local buffers atomically under `self.state`
+        // before performing any side-effecting D2H copies.
         for req in &requests {
             if req.length > 0 && local_seg.find_buffer(req.source_addr, req.length).is_none() {
                 return Err(MagnumError::NotFound(format!(
@@ -332,7 +366,29 @@ impl MemoryRegistry {
                         req.target_addr, remote_buf.location
                     )));
                 }
-                staging_targets.push(self.staging_addr_for(req.source_addr, req.length));
+                let mut st = self.state.lock().unwrap();
+                let Some((base, meta)) = find_containing_entry_mut(
+                    &mut st.registered,
+                    req.source_addr,
+                    req.length,
+                    |m| m.length,
+                ) else {
+                    return Err(MagnumError::NotFound(format!(
+                        "local buffer not registered: addr={:#x}, length={}",
+                        req.source_addr, req.length
+                    )));
+                };
+                if meta.unregistering || meta.publishing {
+                    return Err(MagnumError::Busy(format!(
+                        "local buffer at {base:#x} is currently unregistering or publishing"
+                    )));
+                }
+                meta.active_pins += 1;
+                let staged_opt = meta
+                    .staging_addr
+                    .map(|staging_base| staging_base + (req.source_addr - base));
+                pin_guard.pins.push((req.source_addr, req.length));
+                staging_targets.push(staged_opt);
             } else {
                 staging_targets.push(None);
             }
@@ -351,7 +407,7 @@ impl MemoryRegistry {
             effective.push(req);
         }
 
-        Ok(effective)
+        Ok((effective, pin_guard))
     }
 
     /// Complete a host-staged RDMA Read slice by copying `[source_addr, source_addr + length)`
@@ -388,14 +444,18 @@ impl MemoryRegistry {
             find_containing_entry(&st.staging_to_gpu, source_addr, length, |&(_, len)| len)
         {
             if let Some(meta) = st.registered.get_mut(&gpu_base) {
-                meta.active_pins += 1;
+                if !meta.unregistering && !meta.publishing {
+                    meta.active_pins += 1;
+                }
             }
             return;
         }
         if let Some((_, meta)) =
             find_containing_entry_mut(&mut st.registered, source_addr, length, |m| m.length)
         {
-            meta.active_pins += 1;
+            if !meta.unregistering && !meta.publishing {
+                meta.active_pins += 1;
+            }
         }
     }
 
@@ -433,9 +493,13 @@ impl MemoryRegistry {
 
     /// O(log N) lookup mapping a local GPU `[addr, addr + length)` range to its
     /// companion host staging buffer address, if the buffer is using host staging.
+    #[allow(dead_code)]
     fn staging_addr_for(&self, addr: u64, length: u64) -> Option<u64> {
         let st = self.state.lock().unwrap();
         let (base, meta) = find_containing_entry(&st.registered, addr, length, |m| m.length)?;
+        if meta.unregistering || meta.publishing {
+            return None;
+        }
         let staging_base = meta.staging_addr?;
         Some(staging_base + (addr - base))
     }
@@ -499,6 +563,7 @@ impl MemoryRegistry {
                 staging_addr: None,
                 staging_location: None,
                 unregistering: false,
+                publishing: true,
                 active_pins: 0,
             },
             vec![BufferDesc {
@@ -558,6 +623,7 @@ impl MemoryRegistry {
                 staging_addr: Some(staging_addr),
                 staging_location: Some(staging_loc.clone()),
                 unregistering: false,
+                publishing: true,
                 active_pins: 0,
             },
             vec![
@@ -642,6 +708,13 @@ impl MemoryRegistry {
             return Err(err);
         }
 
+        // Publication succeeded: mark the registration usable by transfers and `unregister`.
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(meta) = st.registered.get_mut(&addr) {
+                meta.publishing = false;
+            }
+        }
         guard.commit();
         Ok(())
     }

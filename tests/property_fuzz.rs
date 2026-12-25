@@ -238,7 +238,9 @@ fn fuzz_untrusted_protobuf_conversions_never_panic() {
             },
         };
 
-        let seg = SegmentDesc::from(seg_msg);
+        let Ok(seg) = SegmentDesc::try_from(seg_msg) else {
+            continue;
+        };
         // Post-deserialization structural invariant: buffers MUST be sorted by `addr`
         // so O(log N) binary search in `find_buffer` holds even for untrusted wire inputs.
         assert!(

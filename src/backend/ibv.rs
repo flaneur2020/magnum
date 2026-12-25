@@ -13,7 +13,8 @@ use crate::types::Permission;
 pub const IBV_ACCESS_LOCAL_WRITE: c_int = 1 << 0;
 pub const IBV_ACCESS_REMOTE_WRITE: c_int = 1 << 1;
 pub const IBV_ACCESS_REMOTE_READ: c_int = 1 << 2;
-pub const IBV_ACCESS_RELAXED_ORDERING: c_int = 1 << 5;
+/// `IBV_ACCESS_OPTIONAL_FIRST = 1 << 20` in Linux `rdma-core` `<infiniband/verbs.h>`.
+pub const IBV_ACCESS_RELAXED_ORDERING: c_int = 1 << 20;
 
 /// Convert [`Permission`] to `libibverbs` MR access flags.
 pub fn permission_to_ibv_access(perm: Permission) -> c_int {

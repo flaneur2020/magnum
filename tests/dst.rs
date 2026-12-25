@@ -402,17 +402,18 @@ fn dst_asymmetric_control_partition_and_node_restart_recovery() {
         .unwrap();
 
     // Refresh `part-b` on `part-a`: old `a_to_b` targeted pre-crash `buf_b` whose rkey
-    // no longer exists, so `poll_once` reports missing rkey and `TimeoutSlice` cleans it up.
+    // no longer exists, so `PostRdmaWr` immediately reports `CompleteSliceErr` and
+    // terminates as `Failed` once retries are exhausted (without orphaning in `Inflight`).
     node_a.open_segment("part-b").unwrap();
     clock.advance(50_000);
-    for _ in 0..10 {
+    for _ in 0..25 {
         let _ = node_a.poll_once();
         hs_a.drain_all();
         clock.advance(params.workers.slice_timeout_ns);
     }
     assert_eq!(
         node_a.get_overall_status(a_to_b).unwrap().status,
-        TransferStatus::Timeout
+        TransferStatus::Failed
     );
     node_a.free_batch(a_to_b).unwrap();
 

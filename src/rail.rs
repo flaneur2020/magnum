@@ -62,6 +62,8 @@ impl RailMonitor {
 
         let local_nics = local.rdma_nic_ids();
         let remote_nics = remote.rdma_nic_ids();
+        self.rail_states
+            .retain(|(l, r), _| local_nics.contains(l) && remote_nics.contains(r));
         for &l in &local_nics {
             for &r in &remote_nics {
                 self.rail_states.entry((l, r)).or_default();
@@ -92,9 +94,10 @@ impl RailMonitor {
 
     /// Check if rail `(local_nic, remote_nic)` is currently available at `now_ns`.
     /// Automatically resumes a paused rail whose cooldown has elapsed.
+    /// Unknown/uninitialized rails default to available (`true`), consistent with `is_available_at`.
     pub fn is_available(&mut self, local_nic: NicId, remote_nic: NicId, now_ns: TimestampNs) -> bool {
         let Some(st) = self.rail_states.get_mut(&(local_nic, remote_nic)) else {
-            return false;
+            return true;
         };
         if st.paused {
             if now_ns >= st.resume_at_ns {
