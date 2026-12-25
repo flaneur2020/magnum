@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::error::{Result, TannError};
+use crate::error::{Result, MagnumError};
 use crate::protocol::action::{EngineAction, EngineEffect};
 use crate::protocol::state::{
     BatchRecord, EndpointRecord, EndpointStatus, EngineState, ProtocolConfig, SliceRecord,
@@ -44,7 +44,7 @@ impl ProtocolMachine {
         match action {
             EngineAction::Tick { now_ns } => {
                 if now_ns < self.state.now_ns {
-                    return Err(TannError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidTransition(format!(
                         "clock cannot move backward: {} < {}",
                         now_ns, self.state.now_ns
                     )));
@@ -54,7 +54,7 @@ impl ProtocolMachine {
 
             EngineAction::AllocateBatch { max_size } => {
                 if max_size == 0 {
-                    return Err(TannError::InvalidArgument(
+                    return Err(MagnumError::InvalidArgument(
                         "batch max_size must be > 0".into(),
                     ));
                 }
@@ -77,12 +77,12 @@ impl ProtocolMachine {
                     .state
                     .batches
                     .get(&batch_id)
-                    .ok_or(TannError::BatchNotFound(batch_id))?;
+                    .ok_or(MagnumError::BatchNotFound(batch_id))?;
 
                 for &tid in &batch.task_ids {
                     if let Some(task) = self.state.tasks.get(&tid) {
                         if !task.status.is_terminal() {
-                            return Err(TannError::BatchBusy(batch_id));
+                            return Err(MagnumError::BatchBusy(batch_id));
                         }
                     }
                 }
@@ -109,11 +109,11 @@ impl ProtocolMachine {
                         .state
                         .batches
                         .get(&batch_id)
-                        .ok_or(TannError::BatchNotFound(batch_id))?;
+                        .ok_or(MagnumError::BatchNotFound(batch_id))?;
                     (b.task_ids.len(), b.max_size)
                 };
                 if current_len + requests.len() > max_size {
-                    return Err(TannError::BatchFull {
+                    return Err(MagnumError::BatchFull {
                         capacity: max_size,
                         requested: current_len + requests.len(),
                     });
@@ -213,9 +213,9 @@ impl ProtocolMachine {
                     .state
                     .endpoints
                     .get_mut(&ep_id)
-                    .ok_or(TannError::EndpointNotFound(ep_id))?;
+                    .ok_or(MagnumError::EndpointNotFound(ep_id))?;
                 if ep.status != EndpointStatus::Handshaking {
-                    return Err(TannError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidTransition(format!(
                         "EndpointConnected requires Handshaking, got {:?}",
                         ep.status
                     )));
@@ -230,9 +230,9 @@ impl ProtocolMachine {
                         .state
                         .endpoints
                         .get_mut(&ep_id)
-                        .ok_or(TannError::EndpointNotFound(ep_id))?;
+                        .ok_or(MagnumError::EndpointNotFound(ep_id))?;
                     if ep.status != EndpointStatus::Handshaking {
-                        return Err(TannError::InvalidTransition(format!(
+                        return Err(MagnumError::InvalidTransition(format!(
                             "EndpointConnectFailed requires Handshaking, got {:?}",
                             ep.status
                         )));
@@ -258,9 +258,9 @@ impl ProtocolMachine {
                     .state
                     .slices
                     .get(&slice_id)
-                    .ok_or(TannError::SliceNotFound(slice_id))?;
+                    .ok_or(MagnumError::SliceNotFound(slice_id))?;
                 if slice.state != SliceState::Queued {
-                    return Err(TannError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidTransition(format!(
                         "ScheduleSlice requires Queued, got {:?}",
                         slice.state
                     )));
@@ -269,21 +269,21 @@ impl ProtocolMachine {
                     .state
                     .endpoints
                     .get_mut(&ep_id)
-                    .ok_or(TannError::EndpointNotFound(ep_id))?;
+                    .ok_or(MagnumError::EndpointNotFound(ep_id))?;
                 if ep.status != EndpointStatus::Ready {
-                    return Err(TannError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidTransition(format!(
                         "ScheduleSlice requires Ready endpoint, got {:?}",
                         ep.status
                     )));
                 }
                 if qp_index >= ep.qp_wr_depth.len() {
-                    return Err(TannError::InvalidArgument(format!(
+                    return Err(MagnumError::InvalidArgument(format!(
                         "qp_index {qp_index} out of range {}",
                         ep.qp_wr_depth.len()
                     )));
                 }
                 if ep.qp_wr_depth[qp_index] >= self.state.config.max_qp_wr {
-                    return Err(TannError::QpFull { ep_id, qp_index });
+                    return Err(MagnumError::QpFull { ep_id, qp_index });
                 }
 
                 // Mark visited in SIEVE cache if still active
@@ -311,7 +311,7 @@ impl ProtocolMachine {
             EngineAction::CompleteSliceOk { slice_id, now_ns } => {
                 self.advance_clock(now_ns);
                 let Some(slice) = self.state.slices.get(&slice_id) else {
-                    return Err(TannError::SliceNotFound(slice_id));
+                    return Err(MagnumError::SliceNotFound(slice_id));
                 };
                 let SliceState::Inflight { ep_id, qp_index } = slice.state else {
                     // Idempotent ignore if already resolved (e.g., raced with software timeout)
@@ -326,7 +326,7 @@ impl ProtocolMachine {
                         .state
                         .endpoints
                         .get_mut(&ep_id)
-                        .ok_or(TannError::EndpointNotFound(ep_id))?;
+                        .ok_or(MagnumError::EndpointNotFound(ep_id))?;
                     ep.qp_wr_depth[qp_index] -= 1;
                     ep.inflight_count -= 1;
                     ep.path.local_nic
@@ -348,7 +348,7 @@ impl ProtocolMachine {
             } => {
                 self.advance_clock(now_ns);
                 let Some(slice) = self.state.slices.get(&slice_id) else {
-                    return Err(TannError::SliceNotFound(slice_id));
+                    return Err(MagnumError::SliceNotFound(slice_id));
                 };
                 let SliceState::Inflight { ep_id, qp_index } = slice.state else {
                     // Idempotent ignore (e.g., flush completion arriving after software timeout)
@@ -362,7 +362,7 @@ impl ProtocolMachine {
                         .state
                         .endpoints
                         .get_mut(&ep_id)
-                        .ok_or(TannError::EndpointNotFound(ep_id))?;
+                        .ok_or(MagnumError::EndpointNotFound(ep_id))?;
                     ep.qp_wr_depth[qp_index] -= 1;
                     ep.inflight_count -= 1;
                     let needs_reset = ep.status == EndpointStatus::Ready;
@@ -408,7 +408,7 @@ impl ProtocolMachine {
             EngineAction::TimeoutSlice { slice_id, now_ns } => {
                 self.advance_clock(now_ns);
                 let Some(slice) = self.state.slices.get(&slice_id) else {
-                    return Err(TannError::SliceNotFound(slice_id));
+                    return Err(MagnumError::SliceNotFound(slice_id));
                 };
                 let SliceState::Inflight { ep_id, qp_index } = slice.state else {
                     return Ok(effects);
@@ -416,7 +416,7 @@ impl ProtocolMachine {
                 if self.state.now_ns.saturating_sub(slice.enqueue_ts)
                     < self.state.config.slice_timeout_ns
                 {
-                    return Err(TannError::InvalidTransition(
+                    return Err(MagnumError::InvalidTransition(
                         "slice has not reached timeout threshold".into(),
                     ));
                 }
@@ -428,7 +428,7 @@ impl ProtocolMachine {
                         .state
                         .endpoints
                         .get_mut(&ep_id)
-                        .ok_or(TannError::EndpointNotFound(ep_id))?;
+                        .ok_or(MagnumError::EndpointNotFound(ep_id))?;
                     ep.qp_wr_depth[qp_index] -= 1;
                     ep.inflight_count -= 1;
                     let needs_reset = ep.status != EndpointStatus::Reset
@@ -462,9 +462,9 @@ impl ProtocolMachine {
                     .state
                     .slices
                     .get_mut(&slice_id)
-                    .ok_or(TannError::SliceNotFound(slice_id))?;
+                    .ok_or(MagnumError::SliceNotFound(slice_id))?;
                 if slice.state != SliceState::Queued {
-                    return Err(TannError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidTransition(format!(
                         "CancelSlice requires Queued, got {:?}",
                         slice.state
                     )));
@@ -480,9 +480,9 @@ impl ProtocolMachine {
                     .state
                     .endpoints
                     .get_mut(&ep_id)
-                    .ok_or(TannError::EndpointNotFound(ep_id))?;
+                    .ok_or(MagnumError::EndpointNotFound(ep_id))?;
                 if ep.status == EndpointStatus::Reclaimed {
-                    return Err(TannError::InvalidTransition(
+                    return Err(MagnumError::InvalidTransition(
                         "cannot reset a reclaimed endpoint".into(),
                     ));
                 }
@@ -502,15 +502,15 @@ impl ProtocolMachine {
                     .state
                     .endpoints
                     .get(&ep_id)
-                    .ok_or(TannError::EndpointNotFound(ep_id))?;
+                    .ok_or(MagnumError::EndpointNotFound(ep_id))?;
                 if ep.inflight_count > 0 {
-                    return Err(TannError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidTransition(format!(
                         "cannot reclaim endpoint {:?} with {} inflight slices",
                         ep_id, ep.inflight_count
                     )));
                 }
                 if !self.state.sieve.reclaim_one(ep_id) {
-                    return Err(TannError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidTransition(format!(
                         "endpoint {:?} is not in SIEVE waiting_list",
                         ep_id
                     )));
@@ -603,18 +603,18 @@ impl ProtocolMachine {
             .state
             .batches
             .get(&batch_id)
-            .ok_or(TannError::BatchNotFound(batch_id))?;
+            .ok_or(MagnumError::BatchNotFound(batch_id))?;
         let &task_id = batch
             .task_ids
             .get(task_index)
-            .ok_or(TannError::InvalidArgument(format!(
+            .ok_or(MagnumError::InvalidArgument(format!(
                 "task index {task_index} out of bounds"
             )))?;
         let task = self
             .state
             .tasks
             .get(&task_id)
-            .ok_or(TannError::TaskNotFound(task_id))?;
+            .ok_or(MagnumError::TaskNotFound(task_id))?;
         Ok(task.task_status())
     }
 
@@ -624,7 +624,7 @@ impl ProtocolMachine {
             .state
             .batches
             .get(&batch_id)
-            .ok_or(TannError::BatchNotFound(batch_id))?;
+            .ok_or(MagnumError::BatchNotFound(batch_id))?;
         if batch.task_ids.is_empty() {
             return Ok(TaskStatus {
                 status: TransferStatus::Completed,
@@ -640,7 +640,7 @@ impl ProtocolMachine {
                 .state
                 .tasks
                 .get(&tid)
-                .ok_or(TannError::TaskNotFound(tid))?;
+                .ok_or(MagnumError::TaskNotFound(tid))?;
             total_bytes += task.transferred_bytes;
             match task.status {
                 TransferStatus::Completed => {}
@@ -677,7 +677,7 @@ impl ProtocolMachine {
 
         for slice in self.state.slices.values() {
             if slice.retry_count > self.state.config.max_retry_count {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "slice {:?} retry_count {} > max {}",
                     slice.id, slice.retry_count, self.state.config.max_retry_count
                 )));
@@ -687,13 +687,13 @@ impl ProtocolMachine {
                 *actual_ep_inflight.entry(ep_id).or_insert(0) += 1;
 
                 let ep = self.state.endpoints.get(&ep_id).ok_or_else(|| {
-                    TannError::InvariantViolation(format!(
+                    MagnumError::InvariantViolation(format!(
                         "inflight slice {:?} references missing endpoint {:?}",
                         slice.id, ep_id
                     ))
                 })?;
                 if ep.status == EndpointStatus::Reclaimed {
-                    return Err(TannError::InvariantViolation(format!(
+                    return Err(MagnumError::InvariantViolation(format!(
                         "inflight slice {:?} references reclaimed endpoint {:?}",
                         slice.id, ep_id
                     )));
@@ -705,7 +705,7 @@ impl ProtocolMachine {
         for ep in self.state.endpoints.values() {
             let expected_ep_inflight = actual_ep_inflight.get(&ep.id).copied().unwrap_or(0);
             if ep.inflight_count != expected_ep_inflight {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "endpoint {:?} inflight_count {} != actual {}",
                     ep.id, ep.inflight_count, expected_ep_inflight
                 )));
@@ -713,14 +713,14 @@ impl ProtocolMachine {
             let mut sum_qp = 0usize;
             for (q, &depth) in ep.qp_wr_depth.iter().enumerate() {
                 if depth > self.state.config.max_qp_wr {
-                    return Err(TannError::InvariantViolation(format!(
+                    return Err(MagnumError::InvariantViolation(format!(
                         "endpoint {:?} qp {q} wr_depth {depth} > max {}",
                         ep.id, self.state.config.max_qp_wr
                     )));
                 }
                 let expected_q = actual_qp_depth.get(&(ep.id, q)).copied().unwrap_or(0);
                 if depth != expected_q {
-                    return Err(TannError::InvariantViolation(format!(
+                    return Err(MagnumError::InvariantViolation(format!(
                         "endpoint {:?} qp {q} wr_depth {depth} != actual {expected_q}",
                         ep.id
                     )));
@@ -728,13 +728,13 @@ impl ProtocolMachine {
                 sum_qp += depth;
             }
             if sum_qp != ep.inflight_count {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "endpoint {:?} sum(qp_wr_depth) {sum_qp} != inflight_count {}",
                     ep.id, ep.inflight_count
                 )));
             }
             if ep.status == EndpointStatus::Reclaimed && ep.inflight_count != 0 {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "reclaimed endpoint {:?} still has {} inflight slices",
                     ep.id, ep.inflight_count
                 )));
@@ -744,13 +744,13 @@ impl ProtocolMachine {
         // 4. Slice count conservation & task terminal consistency
         for task in self.state.tasks.values() {
             if task.success_slices + task.failed_slices != task.resolved_slices {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "task {:?}: success({}) + failed({}) != resolved({})",
                     task.id, task.success_slices, task.failed_slices, task.resolved_slices
                 )));
             }
             if task.resolved_slices > task.num_slices {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "task {:?}: resolved({}) > num_slices({})",
                     task.id, task.resolved_slices, task.num_slices
                 )));
@@ -759,7 +759,7 @@ impl ProtocolMachine {
             let mut actual_err = 0usize;
             for &sid in &task.slice_ids {
                 let s = self.state.slices.get(&sid).ok_or_else(|| {
-                    TannError::InvariantViolation(format!(
+                    MagnumError::InvariantViolation(format!(
                         "task {:?} references missing slice {:?}",
                         task.id, sid
                     ))
@@ -773,7 +773,7 @@ impl ProtocolMachine {
                 }
             }
             if actual_ok != task.success_slices || actual_err != task.failed_slices {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "task {:?}: slice states ({actual_ok} ok, {actual_err} err) != counters ({} ok, {} err)",
                     task.id, task.success_slices, task.failed_slices
                 )));
@@ -781,19 +781,19 @@ impl ProtocolMachine {
             if task.resolved_slices == task.num_slices {
                 if task.success_slices == task.num_slices {
                     if task.status != TransferStatus::Completed {
-                        return Err(TannError::InvariantViolation(format!(
+                        return Err(MagnumError::InvariantViolation(format!(
                             "task {:?} all slices succeeded but status is {:?}",
                             task.id, task.status
                         )));
                     }
                 } else if !task.status.is_terminal() || task.status == TransferStatus::Completed {
-                    return Err(TannError::InvariantViolation(format!(
+                    return Err(MagnumError::InvariantViolation(format!(
                         "task {:?} had failed slices but status is {:?}",
                         task.id, task.status
                     )));
                 }
             } else if task.status != TransferStatus::Pending {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "task {:?} still unresolved ({}/{}) but status is {:?}",
                     task.id, task.resolved_slices, task.num_slices, task.status
                 )));

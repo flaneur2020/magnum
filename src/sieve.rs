@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, TannError};
+use crate::error::{Result, MagnumError};
 use crate::types::{EndpointId, PostPath};
 
 /// A deterministic, safe, index-based SIEVE cache (NSDI'24) for RDMA endpoints,
@@ -204,14 +204,14 @@ impl SieveEndpointStore {
     /// Verify internal SIEVE invariants (also mirrored in Quint).
     pub fn check_invariants(&self) -> Result<()> {
         if self.active.len() > self.max_size {
-            return Err(TannError::InvariantViolation(format!(
+            return Err(MagnumError::InvariantViolation(format!(
                 "SIEVE active len {} exceeds max_size {}",
                 self.active.len(),
                 self.max_size
             )));
         }
         if self.active.len() != self.order.len() {
-            return Err(TannError::InvariantViolation(format!(
+            return Err(MagnumError::InvariantViolation(format!(
                 "SIEVE active len {} != order len {}",
                 self.active.len(),
                 self.order.len()
@@ -219,7 +219,7 @@ impl SieveEndpointStore {
         }
         if let Some(h) = self.hand {
             if h >= self.order.len() {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "SIEVE hand {h} out of bounds for len {}",
                     self.order.len()
                 )));
@@ -227,7 +227,7 @@ impl SieveEndpointStore {
         }
         for (_, (id, _)) in &self.active {
             if self.waiting_list.contains(id) {
-                return Err(TannError::InvariantViolation(format!(
+                return Err(MagnumError::InvariantViolation(format!(
                     "Endpoint {id:?} is in both active map and waiting_list"
                 )));
             }

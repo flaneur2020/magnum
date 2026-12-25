@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::{Result, TannError};
+use crate::error::{Result, MagnumError};
 use crate::protocol::action::EngineAction;
 use crate::protocol::state::EngineState;
 
@@ -43,10 +43,10 @@ pub fn itf_as_i64(v: &Value) -> Result<i64> {
         if let Some(s) = obj.get("#bigint").and_then(|b| b.as_str()) {
             return s
                 .parse::<i64>()
-                .map_err(|e| TannError::InvalidArgument(format!("invalid #bigint {s}: {e}")));
+                .map_err(|e| MagnumError::InvalidArgument(format!("invalid #bigint {s}: {e}")));
         }
     }
-    Err(TannError::InvalidArgument(format!(
+    Err(MagnumError::InvalidArgument(format!(
         "expected ITF integer, got {v}"
     )))
 }
@@ -54,27 +54,27 @@ pub fn itf_as_i64(v: &Value) -> Result<i64> {
 pub fn itf_as_u64(v: &Value) -> Result<u64> {
     let n = itf_as_i64(v)?;
     u64::try_from(n)
-        .map_err(|_| TannError::InvalidArgument(format!("expected non-negative ITF int, got {n}")))
+        .map_err(|_| MagnumError::InvalidArgument(format!("expected non-negative ITF int, got {n}")))
 }
 
 pub fn itf_as_usize(v: &Value) -> Result<usize> {
     let n = itf_as_i64(v)?;
     usize::try_from(n)
-        .map_err(|_| TannError::InvalidArgument(format!("expected non-negative ITF int, got {n}")))
+        .map_err(|_| MagnumError::InvalidArgument(format!("expected non-negative ITF int, got {n}")))
 }
 
 /// Extract a Quint ITF map (`{"#map": [[k, v], ...]}`) into a list of `(key, val)` pairs.
 pub fn itf_as_map(v: &Value) -> Result<&Vec<Value>> {
     v.get("#map")
         .and_then(|m| m.as_array())
-        .ok_or_else(|| TannError::InvalidArgument(format!("expected ITF #map, got {v}")))
+        .ok_or_else(|| MagnumError::InvalidArgument(format!("expected ITF #map, got {v}")))
 }
 
 /// Extract a Quint ITF set (`{"#set": [...]}`) into a slice of values.
 pub fn itf_as_set(v: &Value) -> Result<&Vec<Value>> {
     v.get("#set")
         .and_then(|s| s.as_array())
-        .ok_or_else(|| TannError::InvalidArgument(format!("expected ITF #set, got {v}")))
+        .ok_or_else(|| MagnumError::InvalidArgument(format!("expected ITF #set, got {v}")))
 }
 
 /// Records a Rust protocol execution trace in ITF JSON format for offline
@@ -123,7 +123,7 @@ impl TraceRecorder {
             meta: serde_json::json!({
                 "format": "ITF",
                 "format-description": "https://apalache.informal.systems/docs/adr/015adr-trace.html",
-                "source": "tann-rust-protocol-machine"
+                "source": "magnum-rust-protocol-machine"
             }),
             vars: vec![
                 "action".into(),

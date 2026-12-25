@@ -2,10 +2,10 @@ use thiserror::Error;
 
 use crate::types::{BatchId, EndpointId, NicId, SegmentId, SliceId, TaskId};
 
-pub type Result<T> = std::result::Result<T, TannError>;
+pub type Result<T> = std::result::Result<T, MagnumError>;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum TannError {
+pub enum MagnumError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
@@ -64,14 +64,14 @@ pub enum TannError {
     Io(String),
 }
 
-impl From<std::io::Error> for TannError {
+impl From<std::io::Error> for MagnumError {
     fn from(err: std::io::Error) -> Self {
-        TannError::Io(err.to_string())
+        MagnumError::Io(err.to_string())
     }
 }
 
-impl From<serde_json::Error> for TannError {
+impl From<serde_json::Error> for MagnumError {
     fn from(err: serde_json::Error) -> Self {
-        TannError::InvalidArgument(format!("json error: {err}"))
+        MagnumError::InvalidArgument(format!("json error: {err}"))
     }
 }

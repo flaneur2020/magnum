@@ -7,7 +7,7 @@ use std::thread;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, TannError};
+use crate::error::{Result, MagnumError};
 use crate::segment::{BootstrapDesc, SegmentDesc};
 use crate::types::Notification;
 
@@ -57,7 +57,7 @@ impl ControlPlane for InMemoryControlPlane {
             .unwrap()
             .get(segment_name)
             .cloned()
-            .ok_or_else(|| TannError::SegmentNotFound(segment_name.to_string()))
+            .ok_or_else(|| MagnumError::SegmentNotFound(segment_name.to_string()))
     }
 
     fn register_bootstrap_handler(&self, rpc_addr: &str, handler: BootstrapHandler) {
@@ -82,7 +82,7 @@ impl ControlPlane for InMemoryControlPlane {
             .get(peer_rpc_addr)
             .cloned()
             .ok_or_else(|| {
-                TannError::ControlPlane(format!("no bootstrap handler at {peer_rpc_addr}"))
+                MagnumError::ControlPlane(format!("no bootstrap handler at {peer_rpc_addr}"))
             })?;
         handler(req)
     }
@@ -95,7 +95,7 @@ impl ControlPlane for InMemoryControlPlane {
             .get(peer_rpc_addr)
             .cloned()
             .ok_or_else(|| {
-                TannError::ControlPlane(format!("no notify handler at {peer_rpc_addr}"))
+                MagnumError::ControlPlane(format!("no notify handler at {peer_rpc_addr}"))
             })?;
         handler(notif)
     }
@@ -224,24 +224,24 @@ impl TcpControlClient {
     pub fn get_segment_desc(addr: &str) -> Result<SegmentDesc> {
         match Self::call(addr, &RpcRequest::GetSegmentDesc)? {
             RpcResponse::SegmentDesc(d) => Ok(d),
-            RpcResponse::Err(e) => Err(TannError::ControlPlane(e)),
-            _ => Err(TannError::ControlPlane("unexpected rpc response".into())),
+            RpcResponse::Err(e) => Err(MagnumError::ControlPlane(e)),
+            _ => Err(MagnumError::ControlPlane("unexpected rpc response".into())),
         }
     }
 
     pub fn bootstrap_rdma(addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
         match Self::call(addr, &RpcRequest::BootstrapRdma(req))? {
             RpcResponse::BootstrapRdma(d) => Ok(d),
-            RpcResponse::Err(e) => Err(TannError::ControlPlane(e)),
-            _ => Err(TannError::ControlPlane("unexpected rpc response".into())),
+            RpcResponse::Err(e) => Err(MagnumError::ControlPlane(e)),
+            _ => Err(MagnumError::ControlPlane("unexpected rpc response".into())),
         }
     }
 
     pub fn send_notify(addr: &str, notif: Notification) -> Result<()> {
         match Self::call(addr, &RpcRequest::Notify(notif))? {
             RpcResponse::Ok => Ok(()),
-            RpcResponse::Err(e) => Err(TannError::ControlPlane(e)),
-            _ => Err(TannError::ControlPlane("unexpected rpc response".into())),
+            RpcResponse::Err(e) => Err(MagnumError::ControlPlane(e)),
+            _ => Err(MagnumError::ControlPlane("unexpected rpc response".into())),
         }
     }
 }

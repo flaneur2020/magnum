@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::backend::{RdmaBackend, RdmaWorkCompletion, RdmaWr, RegisteredMr, WcStatus};
-use crate::error::{Result, TannError};
+use crate::error::{Result, MagnumError};
 use crate::segment::DeviceDesc;
 use crate::topology::Topology;
 use crate::types::{EndpointId, MrHandle, NicId, Notification, OpCode, Permission};
@@ -91,7 +91,7 @@ impl SimRdmaFabric {
             .unwrap()
             .get(segment_name)
             .cloned()
-            .ok_or_else(|| TannError::SegmentNotFound(segment_name.to_string()))
+            .ok_or_else(|| MagnumError::SegmentNotFound(segment_name.to_string()))
     }
 }
 
@@ -137,7 +137,7 @@ impl SimNodeState {
                 return Ok(&mut vec[off..off + len]);
             }
         }
-        Err(TannError::BufferOutOfBounds {
+        Err(MagnumError::BufferOutOfBounds {
             addr,
             length: len as u64,
         })
@@ -151,7 +151,7 @@ impl SimNodeState {
                 return Ok(&vec[off..off + len]);
             }
         }
-        Err(TannError::BufferOutOfBounds {
+        Err(MagnumError::BufferOutOfBounds {
             addr,
             length: len as u64,
         })
@@ -212,7 +212,7 @@ impl RdmaBackend for SimRdmaBackend {
             .write()
             .unwrap()
             .remove(&addr)
-            .ok_or(TannError::BufferOutOfBounds { addr, length: 0 })?;
+            .ok_or(MagnumError::BufferOutOfBounds { addr, length: 0 })?;
         Ok(())
     }
 
@@ -256,7 +256,7 @@ impl RdmaBackend for SimRdmaBackend {
             .write()
             .unwrap()
             .remove(&handle)
-            .ok_or_else(|| TannError::InvalidArgument(format!("unknown mr handle {handle:?}")))?;
+            .ok_or_else(|| MagnumError::InvalidArgument(format!("unknown mr handle {handle:?}")))?;
         Ok(())
     }
 
@@ -290,9 +290,9 @@ impl RdmaBackend for SimRdmaBackend {
         let mut eps = self.state.endpoints.lock().unwrap();
         let ep = eps
             .get_mut(&ep_id)
-            .ok_or(TannError::EndpointNotFound(ep_id))?;
+            .ok_or(MagnumError::EndpointNotFound(ep_id))?;
         if ep.reset {
-            return Err(TannError::InvalidTransition(
+            return Err(MagnumError::InvalidTransition(
                 "cannot connect a reset endpoint".into(),
             ));
         }
@@ -333,7 +333,7 @@ impl RdmaBackend for SimRdmaBackend {
             let mut eps = self.state.endpoints.lock().unwrap();
             let ep = eps
                 .get_mut(&wr.ep_id)
-                .ok_or(TannError::EndpointNotFound(wr.ep_id))?;
+                .ok_or(MagnumError::EndpointNotFound(wr.ep_id))?;
             if ep.reset || !ep.connected {
                 self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
                     slice_id: wr.slice_id,

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, TannError};
+use crate::error::{Result, MagnumError};
 use crate::topology::Topology;
 use crate::types::NicId;
 
@@ -74,7 +74,7 @@ impl DeviceQuota {
                 a_t.total_cmp(b_t).then_with(|| a_id.0.cmp(&b_id.0))
             })
             .map(|(nic, _)| nic)
-            .ok_or_else(|| TannError::DeviceNotFound("no candidate NIC in DeviceQuota".into()))?;
+            .ok_or_else(|| MagnumError::DeviceNotFound("no candidate NIC in DeviceQuota".into()))?;
 
         if let Some(d) = self.devices.get_mut(&chosen) {
             d.active_bytes = d.active_bytes.saturating_add(length);

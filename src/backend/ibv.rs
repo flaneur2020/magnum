@@ -1,12 +1,12 @@
 //! Dynamic `libibverbs.so.1` loader (inspired by Mooncake TENT's `ibv_loader.cpp`).
 //!
-//! Loads `libibverbs.so.1` at runtime via `dlopen`/`dlsym` so `tann` compiles
+//! Loads `libibverbs.so.1` at runtime via `dlopen`/`dlsym` so `magnum` compiles
 //! without requiring `infiniband/verbs.h` development headers at build time.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 
-use crate::error::{Result, TannError};
+use crate::error::{Result, MagnumError};
 
 #[repr(C)]
 pub struct IbvDevice {
@@ -43,7 +43,7 @@ impl IbvLoader {
         let lib_name = CString::new("libibverbs.so.1").unwrap();
         let handle = unsafe { libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
-            return Err(TannError::Transport(
+            return Err(MagnumError::Transport(
                 "failed to dlopen libibverbs.so.1".into(),
             ));
         }
@@ -52,7 +52,7 @@ impl IbvLoader {
             let cname = CString::new(name).unwrap();
             let ptr = libc::dlsym(handle, cname.as_ptr());
             if ptr.is_null() {
-                return Err(TannError::Transport(format!(
+                return Err(MagnumError::Transport(format!(
                     "missing symbol {name} in libibverbs.so.1"
                 )));
             }

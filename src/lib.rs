@@ -1,4 +1,4 @@
-//! `tann`: An RDMA Transfer Engine in Rust inspired by Mooncake's TENT engine,
+//! `magnum`: An RDMA Transfer Engine in Rust inspired by Mooncake's TENT engine,
 //! architected with a pure Sans-I/O protocol state machine for direct integration
 //! with [Quint](https://quint-lang.org) formal verification and model-based testing.
 //!
@@ -36,5 +36,5 @@ pub mod topology;
 pub mod types;
 
 pub use engine::TransferEngine;
-pub use error::{Result, TannError};
+pub use error::{Result, MagnumError};
 pub use types::*;

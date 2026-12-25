@@ -12,11 +12,11 @@ use std::collections::BTreeSet;
 use std::process::Command;
 
 use serde_json::Value;
-use tann::protocol::itf::{itf_as_map, itf_as_set, itf_as_u64, itf_as_usize, ItfTrace};
-use tann::protocol::{
+use magnum::protocol::itf::{itf_as_map, itf_as_set, itf_as_u64, itf_as_usize, ItfTrace};
+use magnum::protocol::{
     EndpointStatus, EngineAction, ProtocolConfig, ProtocolMachine, SliceState,
 };
-use tann::types::{
+use magnum::types::{
     BatchId, EndpointId, NicId, OpCode, PostPath, SegmentId, SliceId, TaskId, TransferRequest,
     TransferStatus,
 };

@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tann::backend::sim::SimRdmaFabric;
-use tann::control::{InMemoryControlPlane, TcpControlClient, TcpControlServer};
-use tann::segment::{BootstrapDesc, SegmentDesc};
-use tann::topology::Topology;
-use tann::{
+use magnum::backend::sim::SimRdmaFabric;
+use magnum::control::{InMemoryControlPlane, TcpControlClient, TcpControlServer};
+use magnum::segment::{BootstrapDesc, SegmentDesc};
+use magnum::topology::Topology;
+use magnum::{
     MemoryOptions, NicId, Notification, OpCode, RdmaParams, TransferEngine, TransferRequest,
     TransferStatus, VirtualClock,
 };
@@ -16,8 +16,8 @@ fn make_two_node_cluster(
 ) -> (
     Arc<TransferEngine>,
     Arc<TransferEngine>,
-    Arc<tann::backend::sim::SimRdmaBackend>,
-    Arc<tann::backend::sim::SimRdmaBackend>,
+    Arc<magnum::backend::sim::SimRdmaBackend>,
+    Arc<magnum::backend::sim::SimRdmaBackend>,
 ) {
     let fabric = SimRdmaFabric::new();
     let control = InMemoryControlPlane::new();
@@ -346,7 +346,7 @@ fn tcp_control_plane_roundtrip() {
 #[cfg(feature = "ibverbs")]
 #[test]
 fn ibv_dynamic_loader_smoke() {
-    if let Ok(loader) = tann::backend::ibv::IbvLoader::load() {
+    if let Ok(loader) = magnum::backend::ibv::IbvLoader::load() {
         let _devices = loader.list_device_names().unwrap();
     }
 }

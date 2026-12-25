@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, TannError};
+use crate::error::{Result, MagnumError};
 use crate::topology::Topology;
 use crate::types::{Location, NicId, SegmentId, TransportType, LOCAL_SEGMENT_ID};
 
@@ -175,13 +175,13 @@ impl SegmentManager {
 
     pub fn close_remote(&self, id: SegmentId) -> Result<()> {
         if id == LOCAL_SEGMENT_ID {
-            return Err(TannError::InvalidArgument(
+            return Err(MagnumError::InvalidArgument(
                 "cannot close local segment".into(),
             ));
         }
         let mut state = self.state.write().unwrap();
         let Some(name) = state.id_to_name.remove(&id) else {
-            return Err(TannError::SegmentIdNotFound(id));
+            return Err(MagnumError::SegmentIdNotFound(id));
         };
         state.name_to_id.remove(&name);
         state.cache.remove(&id);
@@ -198,7 +198,7 @@ impl SegmentManager {
             .cache
             .get(&id)
             .cloned()
-            .ok_or(TannError::SegmentIdNotFound(id))
+            .ok_or(MagnumError::SegmentIdNotFound(id))
     }
 
     pub fn get_by_name(&self, name: &str) -> Option<(SegmentId, Arc<SegmentDesc>)> {
@@ -221,7 +221,7 @@ impl SegmentManager {
     pub fn refresh_remote(&self, id: SegmentId, desc: SegmentDesc) -> Result<()> {
         let mut state = self.state.write().unwrap();
         if !state.id_to_name.contains_key(&id) {
-            return Err(TannError::SegmentIdNotFound(id));
+            return Err(MagnumError::SegmentIdNotFound(id));
         }
         state.cache.insert(id, Arc::new(desc));
         self.version.fetch_add(1, Ordering::SeqCst);

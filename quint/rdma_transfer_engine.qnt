@@ -1,4 +1,4 @@
-// Formal specification of the `tann` RDMA Transfer Engine protocol state machine.
+// Formal specification of the `magnum` RDMA Transfer Engine protocol state machine.
 // Mirrors `src/protocol/machine.rs` 1-to-1 for Quint verification and ITF
 // model-based conformance testing.
 module rdma_transfer_engine {

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{RdmaBackend, RdmaWr, WcStatus};
 use crate::control::ControlPlane;
-use crate::error::{Result, TannError};
+use crate::error::{Result, MagnumError};
 use crate::protocol::itf::{ItfTrace, TraceRecorder};
 use crate::protocol::{
     EndpointStatus, EngineAction, EngineEffect, ProtocolConfig, ProtocolMachine, SliceState,
@@ -130,7 +130,7 @@ impl TransferEngine {
             Arc::new(move |req: BootstrapDesc| {
                 let local_nic = topo_for_bs
                     .get_nic_id(&req.peer_nic_name)
-                    .ok_or_else(|| TannError::DeviceNotFound(req.peer_nic_name.clone()))?;
+                    .ok_or_else(|| MagnumError::DeviceNotFound(req.peer_nic_name.clone()))?;
                 let passive_ep_id = EndpointId(
                     next_passive_ep.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
                 );
@@ -272,7 +272,7 @@ impl TransferEngine {
             .lock()
             .unwrap()
             .remove(&addr)
-            .ok_or(TannError::BufferOutOfBounds { addr, length: 0 })?;
+            .ok_or(MagnumError::BufferOutOfBounds { addr, length: 0 })?;
         self.backend.unregister_memory(meta.handle)?;
         self.segments.update_local(|desc| {
             desc.memory
@@ -366,14 +366,14 @@ impl TransferEngine {
         let local_seg = self.segments.local();
         for req in &requests {
             if req.length > 0 && local_seg.find_buffer(req.source_addr, req.length).is_none() {
-                return Err(TannError::BufferOutOfBounds {
+                return Err(MagnumError::BufferOutOfBounds {
                     addr: req.source_addr,
                     length: req.length,
                 });
             }
             let target_seg = self.segments.get(req.target_id)?;
             if req.length > 0 && target_seg.find_buffer(req.target_addr, req.length).is_none() {
-                return Err(TannError::BufferOutOfBounds {
+                return Err(MagnumError::BufferOutOfBounds {
                     addr: req.target_addr,
                     length: req.length,
                 });
@@ -632,7 +632,7 @@ impl TransferEngine {
             .rails
             .find_best_remote_nic(local_nic, &remote_cands, now_ns)
             .or_else(|| remote_cands.first().copied())
-            .ok_or_else(|| TannError::DeviceNotFound("no remote RDMA NIC available".into()))?;
+            .ok_or_else(|| MagnumError::DeviceNotFound("no remote RDMA NIC available".into()))?;
 
         Ok(PostPath {
             local_nic,
@@ -745,7 +745,7 @@ impl TransferEngine {
                             .state()
                             .endpoints
                             .get(&ep_id)
-                            .ok_or(TannError::EndpointNotFound(ep_id))?
+                            .ok_or(MagnumError::EndpointNotFound(ep_id))?
                             .path
                     };
                     let local_seg = self.segments.local();
@@ -753,14 +753,14 @@ impl TransferEngine {
                     let lkey = local_seg
                         .find_buffer(source_addr, length)
                         .and_then(|b| b.lkey_for(path.local_nic))
-                        .ok_or(TannError::BufferOutOfBounds {
+                        .ok_or(MagnumError::BufferOutOfBounds {
                             addr: source_addr,
                             length,
                         })?;
                     let rkey = remote_seg
                         .find_buffer(target_addr, length)
                         .and_then(|b| b.rkey_for(path.remote_nic))
-                        .ok_or(TannError::BufferOutOfBounds {
+                        .ok_or(MagnumError::BufferOutOfBounds {
                             addr: target_addr,
                             length,
                         })?;
@@ -821,7 +821,7 @@ impl TransferEngine {
         let local_nic_name = self
             .topology
             .get_nic(path.local_nic)
-            .ok_or(TannError::NicNotFound(path.local_nic))?
+            .ok_or(MagnumError::NicNotFound(path.local_nic))?
             .name
             .clone();
 
@@ -830,7 +830,7 @@ impl TransferEngine {
             .memory
             .topology
             .get_nic(path.remote_nic)
-            .ok_or(TannError::NicNotFound(path.remote_nic))?
+            .ok_or(MagnumError::NicNotFound(path.remote_nic))?
             .name
             .clone();
 
@@ -850,7 +850,7 @@ impl TransferEngine {
                 .control
                 .bootstrap_rdma(&target_seg.memory.rpc_server_addr, req)?;
             if !reply.reply_msg.is_empty() {
-                return Err(TannError::ControlPlane(reply.reply_msg));
+                return Err(MagnumError::ControlPlane(reply.reply_msg));
             }
             (reply.qp_nums, reply.notify_qp_num)
         };

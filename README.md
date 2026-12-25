@@ -1,8 +1,8 @@
-# tann
+# magnum
 
 A Sans-I/O RDMA transfer engine in Rust, designed from the ground up for [Quint](https://quint-lang.org) formal verification.
 
-![tann architecture](assets/architecture.svg)
+![magnum architecture](assets/architecture.svg)
 
 ## Design
 
