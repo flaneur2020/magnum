@@ -283,6 +283,46 @@ impl SimRdmaBackend {
         eps.values().map(|e| e.inflight_wrs.len()).sum()
     }
 
+    /// Number of deferred in-flight WQEs currently queued on a specific `ep_id`.
+    pub fn pending_wr_count_for_ep(&self, ep_id: EndpointId) -> usize {
+        self.state
+            .endpoints
+            .lock()
+            .unwrap()
+            .get(&ep_id)
+            .map(|e| e.inflight_wrs.len())
+            .unwrap_or(0)
+    }
+
+    /// Deliver the oldest deferred WQE on a specific `ep_id` (used by QP-lifecycle MBT replay).
+    pub fn deliver_deferred_wr_for_ep(&self, ep_id: EndpointId) -> Result<bool> {
+        let wr_opt = {
+            let mut eps = self.state.endpoints.lock().unwrap();
+            let Some(ep) = eps.get_mut(&ep_id) else {
+                return Ok(false);
+            };
+            if ep.inflight_wrs.is_empty() {
+                return Ok(false);
+            }
+            Some((ep.reset || !ep.connected, ep.inflight_wrs.remove(0)))
+        };
+        let Some((is_reset, wr)) = wr_opt else {
+            return Ok(false);
+        };
+        if is_reset {
+            self.state.push_cq(
+                wr.shard_id,
+                RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: WcStatus::FlushErr,
+                },
+            );
+            return Ok(true);
+        }
+        let _ = self.execute_wr_now(wr)?;
+        Ok(true)
+    }
+
     /// Deliver one deferred WQE at flat index `flat_idx` (DST mode), optionally
     /// injecting a completion error (`Some(WcStatus)`). Returns `true` if a WQE was delivered.
     pub fn deliver_deferred_wr(

@@ -670,3 +670,178 @@ fn quint_memory_registry_itf_traces_conform_to_rust() {
     }
     assert!(replayed >= 1);
 }
+
+/// Replay Quint ITF traces from `quint/qp_lifecycle.qnt` step-by-step against
+/// real Rust `SimRdmaBackend` verbs (`create_endpoint_qps`, `connect_endpoint_qps`,
+/// `post_rdma`, `deliver_deferred_wr_for_ep`, `reset_endpoint_qps`, `poll_cq`,
+/// `destroy_endpoint_qps`) + bounded FIFO passive responder QP queue, asserting
+/// exact 1-to-1 live QP count, per-QP wire WR depth, flushed WR draining, and zero leaks.
+#[test]
+fn quint_qp_lifecycle_itf_traces_conform_to_rust_backend() {
+    use magnum::backend::sim::SimRdmaFabric;
+    use magnum::backend::{MemoryRegSpec, RdmaBackend, RdmaWr, WcStatus};
+    use magnum::memory::MemorySpace;
+    use magnum::types::Permission;
+    use std::collections::VecDeque;
+
+    let quint_ok = Command::new("quint").arg("--version").output().is_ok();
+    if !quint_ok {
+        eprintln!("skipping quint qp_lifecycle conformance test: `quint` not found in PATH");
+        return;
+    }
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let out_pattern = tmp_dir.path().join("qp_trace_{seq}.itf.json");
+    let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("quint")
+        .join("qp_lifecycle.qnt");
+
+    let output = Command::new("quint")
+        .arg("run")
+        .arg(&spec_path)
+        .arg("--invariant=all_invariants")
+        .arg("--max-samples=200")
+        .arg("--max-steps=40")
+        .arg("--n-traces=5")
+        .arg("--seed=0x20261225")
+        .arg(format!("--out-itf={}", out_pattern.display()))
+        .output()
+        .expect("failed to execute quint");
+
+    assert!(
+        output.status.success(),
+        "quint run qp_lifecycle failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    const MAX_PASSIVE_QPS: usize = 2;
+    let mut replayed = 0usize;
+
+    for seq in 0..5 {
+        let trace_path = tmp_dir.path().join(format!("qp_trace_{seq}.itf.json"));
+        if !trace_path.exists() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&trace_path).unwrap();
+        let trace = ItfTrace::from_json_str(&raw).unwrap();
+
+        let fabric = SimRdmaFabric::new();
+        let topo = Topology::synthetic(1, 1, 100);
+        let backend_a = fabric.attach_node("mbt-qp-a", &topo);
+        let backend_b = fabric.attach_node("mbt-qp-b", &topo);
+        backend_a.configure_faults(|f| f.defer_completions = true);
+
+        let src_addr = backend_a.memory_space().allocate(4096).unwrap();
+        let dst_addr = backend_b.memory_space().allocate(4096).unwrap();
+        let mr_a = backend_a
+            .register_memory(&MemoryRegSpec::host(src_addr, 4096, Permission::GlobalReadWrite))
+            .unwrap();
+        let mr_b = backend_b
+            .register_memory(&MemoryRegSpec::host(dst_addr, 4096, Permission::GlobalReadWrite))
+            .unwrap();
+
+        let mut passive_queue: VecDeque<EndpointId> = VecDeque::new();
+        let mut next_wr_slice: u64 = 1;
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let id = EndpointId(itf_as_u64(&act["arg1"]).unwrap());
+
+            match kind {
+                "Init" | "CreateInitiatorEp" => {}
+                "HandshakeCreateQp" => {
+                    backend_a.create_endpoint_qps(id, NicId(0), 2).unwrap();
+                }
+                "HandshakeConnectOk" => {
+                    backend_a
+                        .connect_endpoint_qps(id, "mbt-qp-b", "mlx5_0", &[100, 101], 102)
+                        .unwrap();
+                }
+                "HandshakeConnectFailed" => {
+                    // Reset if QPs were created; no-op if failed before create_endpoint_qps
+                    backend_a.reset_endpoint_qps(id).unwrap();
+                }
+                "PostWr" => {
+                    let sid = SliceId(next_wr_slice);
+                    next_wr_slice += 1;
+                    backend_a
+                        .post_rdma(RdmaWr {
+                            shard_id: 0,
+                            slice_id: sid,
+                            ep_id: id,
+                            qp_index: 0,
+                            opcode: OpCode::Write,
+                            local_nic: NicId(0),
+                            source_addr: src_addr,
+                            lkey: mr_a.lkeys[0],
+                            peer_segment_name: "mbt-qp-b".into(),
+                            remote_nic: NicId(0),
+                            target_addr: dst_addr,
+                            rkey: mr_b.rkeys[0],
+                            length: 4096,
+                        })
+                        .unwrap();
+                }
+                "CompleteWireWrOk" => {
+                    assert!(
+                        backend_a.deliver_deferred_wr_for_ep(id).unwrap(),
+                        "trace {seq} step {step_idx}: expected deferred WR on {id:?}"
+                    );
+                    let wcs = backend_a.poll_cq(Some(0), 1).unwrap();
+                    assert_eq!(wcs.len(), 1);
+                    assert_eq!(wcs[0].status, WcStatus::Success);
+                }
+                "ResetInitiatorQp" => {
+                    backend_a.reset_endpoint_qps(id).unwrap();
+                }
+                "DrainFlushedWr" => {
+                    let wcs = backend_a.poll_cq(Some(0), 1).unwrap();
+                    assert_eq!(wcs.len(), 1, "trace {seq} step {step_idx}: expected FlushErr WC");
+                    assert_eq!(wcs[0].status, WcStatus::FlushErr);
+                }
+                "ReclaimAndDestroyInitiatorQp" => {
+                    backend_a.destroy_endpoint_qps(id).unwrap();
+                }
+                "PassiveBootstrapOk" => {
+                    backend_a.create_endpoint_qps(id, NicId(0), 2).unwrap();
+                    backend_a
+                        .connect_endpoint_qps(id, "mbt-qp-b", "mlx5_0", &[200, 201], 202)
+                        .unwrap();
+                    passive_queue.push_back(id);
+                    while passive_queue.len() > MAX_PASSIVE_QPS {
+                        if let Some(oldest) = passive_queue.pop_front() {
+                            backend_a.destroy_endpoint_qps(oldest).unwrap();
+                        }
+                    }
+                }
+                "PassiveBootstrapConnectErr" => {
+                    backend_a.create_endpoint_qps(id, NicId(0), 2).unwrap();
+                    // Simulate connect_endpoint_qps failure -> immediate rollback destroy
+                    backend_a.destroy_endpoint_qps(id).unwrap();
+                }
+                other => panic!("unknown qp_lifecycle action: {other}"),
+            }
+
+            // Assert exact 1-to-1 backend QP count & per-QP wire WR depth against Quint!
+            let q_qps = itf_as_map(&qstate["backend_qps"]).unwrap();
+            assert_eq!(
+                backend_a.live_endpoint_count(),
+                q_qps.len(),
+                "trace {seq} step {step_idx} ({kind}): live backend QP count mismatch"
+            );
+            for pair in q_qps {
+                let q_id = EndpointId(itf_as_u64(&pair[0]).unwrap());
+                let q_wire = itf_as_usize(&pair[1]["wire_wrs"]).unwrap();
+                assert_eq!(
+                    backend_a.pending_wr_count_for_ep(q_id),
+                    q_wire,
+                    "trace {seq} step {step_idx} ({kind}): wire_wrs mismatch on {q_id:?}"
+                );
+            }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}

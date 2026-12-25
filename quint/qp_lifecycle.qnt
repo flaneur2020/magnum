@@ -36,6 +36,11 @@ module qp_lifecycle {
     flushed_wrs: int
   }
 
+  type ActionTag = {
+    kind: str,
+    arg1: int
+  }
+
   pure val MAX_INITIATOR_EPS: int = 2
   pure val MAX_QP_WR: int = 2
   pure val MAX_PASSIVE_QPS: int = 2
@@ -64,6 +69,7 @@ module qp_lifecycle {
 
   // Bounded FIFO queue of live passive responder QPs
   var passive_queue: List[EpId]
+  var last_action: ActionTag
 
   action init = all {
     next_init_id' = 1,
@@ -74,6 +80,7 @@ module qp_lifecycle {
     pending_handshakes' = Set(),
     backend_qps' = Map(),
     passive_queue' = List(),
+    last_action' = { kind: "Init", arg1: 0 },
   }
 
   // =========================================================================
@@ -102,6 +109,7 @@ module qp_lifecycle {
       pending_handshakes' = pending_handshakes.union(Set(id)),
       backend_qps' = backend_qps,
       passive_queue' = passive_queue,
+      last_action' = { kind: "CreateInitiatorEp", arg1: id },
     }
   }
 
@@ -117,6 +125,7 @@ module qp_lifecycle {
     pending_handshakes' = pending_handshakes,
     backend_qps' = backend_qps.put(id, { state: QInit, wire_wrs: 0, flushed_wrs: 0 }),
     passive_queue' = passive_queue,
+    last_action' = { kind: "HandshakeCreateQp", arg1: id },
   }
 
   // 3a. Async handshake step 2 (Ok): `connect_endpoint_qps` transitions QInit -> QRts,
@@ -133,6 +142,7 @@ module qp_lifecycle {
     pending_handshakes' = pending_handshakes.exclude(Set(id)),
     backend_qps' = backend_qps.put(id, { ...backend_qps.get(id), state: QRts }),
     passive_queue' = passive_queue,
+    last_action' = { kind: "HandshakeConnectOk", arg1: id },
   }
 
   // 3b. Async handshake step 2 (Err): bootstrap/connect fails -> `EndpointConnectFailed`
@@ -153,6 +163,7 @@ module qp_lifecycle {
       pending_handshakes' = pending_handshakes.exclude(Set(id)),
       backend_qps' = nextBackend,
       passive_queue' = passive_queue,
+      last_action' = { kind: "HandshakeConnectFailed", arg1: id },
     }
   }
 
@@ -173,6 +184,7 @@ module qp_lifecycle {
       pending_handshakes' = pending_handshakes,
       backend_qps' = backend_qps.put(id, { ...qp, wire_wrs: qp.wire_wrs + 1 }),
       passive_queue' = passive_queue,
+      last_action' = { kind: "PostWr", arg1: id },
     }
   }
 
@@ -191,6 +203,7 @@ module qp_lifecycle {
       pending_handshakes' = pending_handshakes,
       backend_qps' = backend_qps.put(id, { ...qp, wire_wrs: qp.wire_wrs - 1 }),
       passive_queue' = passive_queue,
+      last_action' = { kind: "CompleteWireWrOk", arg1: id },
     }
   }
 
@@ -215,6 +228,7 @@ module qp_lifecycle {
         flushed_wrs: qp.flushed_wrs + qp.wire_wrs
       }),
       passive_queue' = passive_queue,
+      last_action' = { kind: "ResetInitiatorQp", arg1: id },
     }
   }
 
@@ -234,6 +248,7 @@ module qp_lifecycle {
       pending_handshakes' = pending_handshakes,
       backend_qps' = backend_qps.put(id, { ...qp, flushed_wrs: qp.flushed_wrs - 1 }),
       passive_queue' = passive_queue,
+      last_action' = { kind: "DrainFlushedWr", arg1: id },
     }
   }
 
@@ -260,6 +275,7 @@ module qp_lifecycle {
       pending_handshakes' = pending_handshakes,
       backend_qps' = if (backend_qps.keys().contains(id)) removeQpKey(backend_qps, id) else backend_qps,
       passive_queue' = passive_queue,
+      last_action' = { kind: "ReclaimAndDestroyInitiatorQp", arg1: id },
     }
   }
 
@@ -286,19 +302,24 @@ module qp_lifecycle {
       pending_handshakes' = pending_handshakes,
       backend_qps' = nextBackend,
       passive_queue' = nextQueue,
+      last_action' = { kind: "PassiveBootstrapOk", arg1: id },
     }
   }
 
   // Peer bootstrap connect fails after create_endpoint_qps: immediately destroys created QP.
   action passiveBootstrapConnectErr: bool = all {
-    next_init_id' = next_init_id,
-    next_passive_id' = next_passive_id + 1,
-    proto_eps' = proto_eps,
-    sieve_active' = sieve_active,
-    sieve_waiting' = sieve_waiting,
-    pending_handshakes' = pending_handshakes,
-    backend_qps' = backend_qps,
-    passive_queue' = passive_queue,
+    val id = next_passive_id
+    all {
+      next_init_id' = next_init_id,
+      next_passive_id' = next_passive_id + 1,
+      proto_eps' = proto_eps,
+      sieve_active' = sieve_active,
+      sieve_waiting' = sieve_waiting,
+      pending_handshakes' = pending_handshakes,
+      backend_qps' = backend_qps,
+      passive_queue' = passive_queue,
+      last_action' = { kind: "PassiveBootstrapConnectErr", arg1: id },
+    }
   }
 
   action step = any {
