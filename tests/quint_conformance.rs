@@ -2,17 +2,18 @@
 //!
 //! Runs `quint run` on `quint/rdma_transfer_engine.qnt` to generate random
 //! invariant-checked ITF traces, then replays every single step of every trace
-//! against the Rust [`ProtocolMachine`], asserting:
-//! 1. Every Rust safety invariant holds after every step.
-//! 2. Rust's `now_ns`, `tasks`, `slices`, `endpoints` (including `qp_wr_depth`
-//!    and `inflight_count`), and `sieve_waiting` match the Quint model state
-//!    1-to-1 at every step.
+//! against the Rust [`ProtocolMachine`] with ZERO internal state mutation,
+//! asserting:
+//! 1. Every Rust safety invariant (including `DeviceQuota` conservation and
+//!    O(active) slice index consistency) holds after every step.
+//! 2. Rust's `now_ns`, `tasks`, `slices`, live `endpoints` (with GC on reclaim),
+//!    `sieve_waiting`, `sieve_hand`, and `quota_active` match Quint 1-to-1.
 
 use std::collections::BTreeSet;
 use std::process::Command;
 
 use serde_json::Value;
-use magnum::protocol::itf::{itf_as_map, itf_as_set, itf_as_u64, itf_as_usize, ItfTrace};
+use magnum::protocol::itf::{itf_as_i64, itf_as_map, itf_as_set, itf_as_u64, itf_as_usize, ItfTrace};
 use magnum::protocol::{
     EndpointStatus, EngineAction, ProtocolConfig, ProtocolMachine, SliceState,
 };
@@ -127,12 +128,12 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
         }
     }
 
-    // 4. Endpoints & WR depths
+    // 4. Live Endpoints & WR depths (reclaimed endpoints are GC'd in both models)
     let q_eps = itf_as_map(&qstate["endpoints"]).unwrap();
     assert_eq!(
         st.endpoints.len(),
         q_eps.len(),
-        "step {step_idx}: endpoint count mismatch"
+        "step {step_idx}: live endpoint count mismatch"
     );
     for pair in q_eps {
         let ep_id = EndpointId(itf_as_u64(&pair[0]).unwrap());
@@ -142,7 +143,6 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
             "EHandshaking" => EndpointStatus::Handshaking,
             "EReady" => EndpointStatus::Ready,
             "EReset" => EndpointStatus::Reset,
-            "EReclaimed" => EndpointStatus::Reclaimed,
             other => panic!("unexpected Quint EndpointStatus tag: {other}"),
         };
         assert_eq!(
@@ -164,7 +164,7 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
         }
     }
 
-    // 5. SIEVE waiting_list
+    // 5. SIEVE waiting_list and exact SIEVE hand
     let q_waiting: BTreeSet<EndpointId> = itf_as_set(&qstate["sieve_waiting"])
         .unwrap()
         .iter()
@@ -175,6 +175,46 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
         &q_waiting,
         "step {step_idx}: sieve_waiting mismatch"
     );
+    let q_hand = itf_as_i64(&qstate["sieve_hand"]).unwrap();
+    let r_hand: i64 = st.sieve.hand().map(|h| h as i64).unwrap_or(-1);
+    assert_eq!(r_hand, q_hand, "step {step_idx}: sieve_hand mismatch");
+
+    // 6. DeviceQuota active bytes per NIC
+    for pair in itf_as_map(&qstate["quota_active"]).unwrap() {
+        let nic = NicId(itf_as_usize(&pair[0]).unwrap());
+        let q_bytes = itf_as_u64(&pair[1]).unwrap();
+        assert_eq!(
+            st.quota.active_bytes(nic),
+            q_bytes,
+            "step {step_idx}: quota_active[{nic:?}] mismatch"
+        );
+    }
+
+    // 7. RailMonitor circuit-breaker state per (local_nic, remote_nic)
+    for pair in itf_as_map(&qstate["rails"]).unwrap() {
+        let path_obj = &pair[0];
+        let l_nic = NicId(itf_as_usize(&path_obj["local_nic"]).unwrap());
+        let r_nic = NicId(itf_as_usize(&path_obj["remote_nic"]).unwrap());
+        let qr = &pair[1];
+        let q_err = itf_as_u64(&qr["error_count"]).unwrap() as u32;
+        let q_cd = itf_as_u64(&qr["cooldown_ns"]).unwrap();
+        let q_paused = qr["paused"].as_bool().unwrap();
+        let q_resume = itf_as_u64(&qr["resume_at_ns"]).unwrap();
+
+        let rr = st.rails.rail_states.get(&(l_nic, r_nic));
+        match rr {
+            Some(r) => {
+                assert_eq!(r.error_count, q_err, "step {step_idx}: rail ({l_nic:?},{r_nic:?}) error_count");
+                assert_eq!(r.cooldown_ns, q_cd, "step {step_idx}: rail ({l_nic:?},{r_nic:?}) cooldown_ns");
+                assert_eq!(r.paused, q_paused, "step {step_idx}: rail ({l_nic:?},{r_nic:?}) paused");
+                assert_eq!(r.resume_at_ns, q_resume, "step {step_idx}: rail ({l_nic:?},{r_nic:?}) resume_at_ns");
+            }
+            None => {
+                assert_eq!(q_err, 0, "step {step_idx}: missing rail ({l_nic:?},{r_nic:?}) has nonzero quint error_count");
+                assert!(!q_paused, "step {step_idx}: missing rail ({l_nic:?},{r_nic:?}) is paused in quint");
+            }
+        }
+    }
 }
 
 fn replay_itf_trace(trace: &ItfTrace) {
@@ -182,10 +222,12 @@ fn replay_itf_trace(trace: &ItfTrace) {
     let block_size = cfg.block_size;
     let mut machine = ProtocolMachine::new(cfg);
 
-    // Pre-allocate BatchId(1) to host tasks submitted by the Quint trace
-    machine
+    let batch_id = machine
         .step(EngineAction::AllocateBatch { max_size: 64 })
+        .unwrap()
+        .created_batch
         .unwrap();
+    assert_eq!(batch_id, BatchId(1));
     machine.check_invariants().unwrap();
 
     for (idx, qstate) in trace.states.iter().enumerate() {
@@ -212,7 +254,7 @@ fn replay_itf_trace(trace: &ItfTrace) {
                 };
                 machine
                     .step(EngineAction::SubmitTransfer {
-                        batch_id: BatchId(1),
+                        batch_id,
                         requests: vec![req],
                         notification: None,
                         now_ns: a2,
@@ -220,14 +262,7 @@ fn replay_itf_trace(trace: &ItfTrace) {
                     .unwrap();
             }
             "CreateEndpoint" => {
-                let victim_id = a3;
-                if victim_id != 0 {
-                    // Align nondeterministic Quint eviction victim with Rust SIEVE
-                    machine
-                        .state_mut()
-                        .sieve
-                        .remove_by_id(EndpointId(victim_id));
-                }
+                // No SIEVE hack: Rust's real deterministic SIEVE algorithm is tested directly!
                 let path = PostPath {
                     local_nic: NicId(a1 as usize),
                     remote_segment: SegmentId(1),
@@ -253,7 +288,7 @@ fn replay_itf_trace(trace: &ItfTrace) {
                     .unwrap();
             }
             "ScheduleSlice" => {
-                machine
+                let outcome = machine
                     .step(EngineAction::ScheduleSlice {
                         slice_id: SliceId(a1),
                         ep_id: EndpointId(a2),
@@ -261,6 +296,7 @@ fn replay_itf_trace(trace: &ItfTrace) {
                         now_ns: a4,
                     })
                     .unwrap();
+                assert!(outcome.scheduled, "step {idx}: ScheduleSlice must succeed");
             }
             "CompleteSliceOk" => {
                 machine
@@ -314,7 +350,6 @@ fn replay_itf_trace(trace: &ItfTrace) {
 
 #[test]
 fn quint_itf_traces_conform_to_rust_protocol_machine() {
-    // Check if `quint` CLI is available in PATH
     let quint_ok = Command::new("quint").arg("--version").output().is_ok();
     if !quint_ok {
         eprintln!("skipping quint conformance test: `quint` binary not found in PATH");
@@ -334,7 +369,7 @@ fn quint_itf_traces_conform_to_rust_protocol_machine() {
         .arg("--max-samples=200")
         .arg("--max-steps=35")
         .arg("--n-traces=5")
-        .arg("--seed=0x20261224")
+        .arg("--seed=0x20261225")
         .arg(format!("--out-itf={}", out_pattern.display()))
         .output()
         .expect("failed to execute quint");
@@ -362,4 +397,54 @@ fn quint_itf_traces_conform_to_rust_protocol_machine() {
         replayed >= 1,
         "expected at least 1 ITF trace generated by quint"
     );
+}
+
+#[test]
+fn quint_observation_coverage_traces_conform() {
+    let quint_ok = Command::new("quint").arg("--version").output().is_ok();
+    if !quint_ok {
+        eprintln!("skipping quint observation test: `quint` binary not found in PATH");
+        return;
+    }
+
+    let observations = [
+        "obs_sieve_evict_while_inflight",
+        "obs_partial_fail_then_ok",
+        "obs_rail_paused",
+        "obs_timeout_occurred",
+    ];
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("quint")
+        .join("rdma_transfer_engine.qnt");
+
+    for obs in observations {
+        let out_file = tmp_dir.path().join(format!("{obs}.itf.json"));
+        let output = Command::new("quint")
+            .arg("run")
+            .arg(&spec_path)
+            .arg("--invariant=all_invariants")
+            .arg(format!("--observation={obs}"))
+            .arg("--max-samples=5000")
+            .arg("--max-steps=45")
+            .arg(format!("--out-itf={}", out_file.display()))
+            .output()
+            .expect("failed to execute quint");
+
+        assert!(
+            output.status.success(),
+            "quint observation `{obs}` failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let raw = std::fs::read_to_string(&out_file).unwrap();
+        let trace = ItfTrace::from_json_str(&raw).unwrap();
+        assert!(
+            trace.states.len() > 1,
+            "observation `{obs}` trace should have > 1 state"
+        );
+        replay_itf_trace(&trace);
+    }
 }

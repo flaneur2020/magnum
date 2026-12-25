@@ -2,28 +2,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, MagnumError};
+use crate::error::InvariantViolation;
 use crate::types::{EndpointId, PostPath};
 
-/// A deterministic, safe, index-based SIEVE cache (NSDI'24) for RDMA endpoints,
-/// inspired by Mooncake TENT's `SIEVEEndpointStore`.
+/// A deterministic, safe, index-based SIEVE cache (NSDI'24) for RDMA endpoints.
 ///
-/// Key improvements over C++ TENT's raw-pointer/iterator implementation:
-/// - No raw pointers or `std::list` iterator invalidation bugs.
-/// - Fully serializable and deterministic for Quint formal verification.
-/// - Deferred reclamation (`waiting_list`): evicted or removed endpoints are
-///   retained until `inflight_count == 0`, preventing use-after-free while WQEs
-///   are still in flight.
+/// Evicted or explicitly removed endpoints are placed in `waiting_list` and
+/// retained until `inflight_count == 0` before destruction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SieveEndpointStore {
     max_size: usize,
     /// Active key -> (EndpointId, visited)
     active: BTreeMap<PostPath, (EndpointId, bool)>,
-    /// FIFO insertion order: newest at index 0 (front), oldest at `order.len() - 1` (tail).
+    /// Insertion order: newest at index 0 (head), oldest at `order.len() - 1` (tail).
     order: Vec<PostPath>,
     /// SIEVE scan hand index into `order` (`None` means start from tail).
     hand: Option<usize>,
-    /// Evicted or explicitly removed endpoints awaiting zero inflight slices before destruction.
+    /// Evicted or removed endpoints awaiting zero inflight slices before destruction.
     waiting_list: BTreeSet<EndpointId>,
 }
 
@@ -57,6 +52,14 @@ impl SieveEndpointStore {
 
     pub fn waiting_ids(&self) -> &BTreeSet<EndpointId> {
         &self.waiting_list
+    }
+
+    pub fn order(&self) -> &[PostPath] {
+        &self.order
+    }
+
+    pub fn hand(&self) -> Option<usize> {
+        self.hand
     }
 
     pub fn active_ids(&self) -> impl Iterator<Item = EndpointId> + '_ {
@@ -144,7 +147,6 @@ impl SieveEndpointStore {
                     idx - 1
                 };
             } else {
-                // Victim found at `idx`. Advance hand to predecessor (toward head).
                 let victim_key = self.order.remove(idx);
                 self.hand = if self.order.is_empty() {
                     None
@@ -162,8 +164,7 @@ impl SieveEndpointStore {
         }
     }
 
-    /// Reclaim all waiting endpoints for which `can_reclaim(ep_id)` is true (i.e. `inflight == 0`).
-    /// Returns the list of reclaimed `EndpointId`s.
+    /// Reclaim all waiting endpoints for which `can_reclaim(ep_id)` is true (`inflight == 0`).
     pub fn reclaim<F: Fn(EndpointId) -> bool>(&mut self, can_reclaim: F) -> Vec<EndpointId> {
         let ready: Vec<EndpointId> = self
             .waiting_list
@@ -177,7 +178,7 @@ impl SieveEndpointStore {
         ready
     }
 
-    /// Reclaim a specific endpoint from `waiting_list` (used by Quint action replay).
+    /// Reclaim a specific endpoint from `waiting_list`.
     pub fn reclaim_one(&mut self, ep_id: EndpointId) -> bool {
         self.waiting_list.remove(&ep_id)
     }
@@ -201,17 +202,17 @@ impl SieveEndpointStore {
         }
     }
 
-    /// Verify internal SIEVE invariants (also mirrored in Quint).
-    pub fn check_invariants(&self) -> Result<()> {
+    /// Verify internal SIEVE invariants (mirrored in Quint).
+    pub fn check_invariants(&self) -> std::result::Result<(), InvariantViolation> {
         if self.active.len() > self.max_size {
-            return Err(MagnumError::InvariantViolation(format!(
+            return Err(InvariantViolation(format!(
                 "SIEVE active len {} exceeds max_size {}",
                 self.active.len(),
                 self.max_size
             )));
         }
         if self.active.len() != self.order.len() {
-            return Err(MagnumError::InvariantViolation(format!(
+            return Err(InvariantViolation(format!(
                 "SIEVE active len {} != order len {}",
                 self.active.len(),
                 self.order.len()
@@ -219,15 +220,15 @@ impl SieveEndpointStore {
         }
         if let Some(h) = self.hand {
             if h >= self.order.len() {
-                return Err(MagnumError::InvariantViolation(format!(
+                return Err(InvariantViolation(format!(
                     "SIEVE hand {h} out of bounds for len {}",
                     self.order.len()
                 )));
             }
         }
-        for (_, (id, _)) in &self.active {
+        for (id, _) in self.active.values() {
             if self.waiting_list.contains(id) {
-                return Err(MagnumError::InvariantViolation(format!(
+                return Err(InvariantViolation(format!(
                     "Endpoint {id:?} is in both active map and waiting_list"
                 )));
             }
@@ -254,16 +255,13 @@ mod tests {
         let mut store = SieveEndpointStore::new(2);
         assert_eq!(store.insert(path(0), EndpointId(1)), None);
         assert_eq!(store.insert(path(1), EndpointId(2)), None);
-        // Visit path(0) so path(1) is evicted first
         assert_eq!(store.get(&path(0)), Some(EndpointId(1)));
         let evicted = store.insert(path(2), EndpointId(3));
         assert_eq!(evicted, Some(EndpointId(2)));
         assert!(store.waiting_ids().contains(&EndpointId(2)));
         store.check_invariants().unwrap();
 
-        // Still inflight -> cannot reclaim
         assert!(store.reclaim(|_| false).is_empty());
-        // Now drained -> reclaimed
         assert_eq!(store.reclaim(|_| true), vec![EndpointId(2)]);
         assert_eq!(store.waiting_len(), 0);
         store.check_invariants().unwrap();

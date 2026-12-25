@@ -1,64 +1,36 @@
 use thiserror::Error;
 
-use crate::types::{BatchId, EndpointId, NicId, SegmentId, SliceId, TaskId};
-
 pub type Result<T> = std::result::Result<T, MagnumError>;
 
+/// Dedicated error type for formal safety invariant checks (verification/testing).
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("invariant violation: {0}")]
+pub struct InvariantViolation(pub String);
+
+/// Concise, actionable error surface for `magnum`.
+///
+/// Internal backpressure (such as a full QP send queue) is modeled as a normal
+/// control-flow outcome rather than an error, and safety invariant failures use
+/// [`InvariantViolation`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MagnumError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
-    #[error("segment not found: {0}")]
-    SegmentNotFound(String),
+    #[error("not found: {0}")]
+    NotFound(String),
 
-    #[error("segment id not found: {0:?}")]
-    SegmentIdNotFound(SegmentId),
-
-    #[error("buffer out of bounds: addr={addr:#x}, length={length}")]
-    BufferOutOfBounds { addr: u64, length: u64 },
-
-    #[error("device not found: {0}")]
-    DeviceNotFound(String),
-
-    #[error("nic id not found: {0:?}")]
-    NicNotFound(NicId),
-
-    #[error("batch not found: {0:?}")]
-    BatchNotFound(BatchId),
-
-    #[error("batch full: capacity={capacity}, requested={requested}")]
-    BatchFull { capacity: usize, requested: usize },
-
-    #[error("batch still has pending tasks: {0:?}")]
-    BatchBusy(BatchId),
-
-    #[error("task not found: {0:?}")]
-    TaskNotFound(TaskId),
-
-    #[error("slice not found: {0:?}")]
-    SliceNotFound(SliceId),
-
-    #[error("endpoint not found: {0:?}")]
-    EndpointNotFound(EndpointId),
+    #[error("resource busy: {0}")]
+    Busy(String),
 
     #[error("invalid state transition: {0}")]
-    InvalidTransition(String),
-
-    #[error("no available route for slice {0:?}")]
-    NoAvailableRoute(SliceId),
-
-    #[error("qp work request queue full: ep={ep_id:?}, qp={qp_index}")]
-    QpFull { ep_id: EndpointId, qp_index: usize },
+    InvalidState(String),
 
     #[error("transport error: {0}")]
     Transport(String),
 
     #[error("control plane error: {0}")]
     ControlPlane(String),
-
-    #[error("invariant violation: {0}")]
-    InvariantViolation(String),
 
     #[error("io error: {0}")]
     Io(String),

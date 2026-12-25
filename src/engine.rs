@@ -1,20 +1,89 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Pluggable execution strategy for asynchronous endpoint handshakes.
+///
+/// Production engines use [`ThreadedHandshakeDriver`]; deterministic simulation
+/// tests (DST) use [`QueuedHandshakeDriver`] so zero OS threads are spawned and
+/// handshake ordering is 100% controlled by a seeded PRNG.
+pub trait HandshakeDriver: Send + Sync {
+    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>);
+}
+
+/// Default production driver: executes each handshake on a background thread.
+#[derive(Default)]
+pub struct ThreadedHandshakeDriver;
+
+impl HandshakeDriver for ThreadedHandshakeDriver {
+    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        std::thread::spawn(task);
+    }
+}
+
+/// Deterministic simulation driver: queues handshake tasks for single-threaded,
+/// seed-controlled execution (reordering, delaying, or draining on demand).
+#[derive(Default)]
+pub struct QueuedHandshakeDriver {
+    pending: Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>,
+}
+
+impl QueuedHandshakeDriver {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    /// Execute the queued handshake at `index` (allowing deterministic reordering).
+    pub fn run_at(&self, index: usize) -> bool {
+        let task = {
+            let mut q = self.pending.lock().unwrap();
+            if index >= q.len() {
+                return false;
+            }
+            q.remove(index)
+        };
+        if let Some(f) = task {
+            f();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Execute all currently queued handshakes in FIFO order.
+    pub fn drain_all(&self) -> usize {
+        let mut count = 0;
+        while self.run_at(0) {
+            count += 1;
+        }
+        count
+    }
+}
+
+impl HandshakeDriver for QueuedHandshakeDriver {
+    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        self.pending.lock().unwrap().push_back(task);
+    }
+}
+
 use crate::backend::{RdmaBackend, RdmaWr, WcStatus};
 use crate::control::ControlPlane;
-use crate::error::{Result, MagnumError};
+use crate::error::{InvariantViolation, MagnumError, Result};
+use crate::memory::MemorySpace;
 use crate::protocol::itf::{ItfTrace, TraceRecorder};
 use crate::protocol::{
-    EndpointStatus, EngineAction, EngineEffect, ProtocolConfig, ProtocolMachine, SliceState,
+    EndpointStatus, EngineAction, EngineEffect, ProtocolConfig, ProtocolMachine, StepOutcome,
 };
-use crate::quota::DeviceQuota;
 use crate::segment::{BootstrapDesc, BufferDesc, SegmentDesc, SegmentManager};
 use crate::topology::Topology;
 use crate::types::{
-    BatchId, Clock, EndpointId, MemoryOptions, MrHandle, NicId, Notification, PostPath, RdmaParams,
-    SegmentId, SliceId, SystemClock, TaskStatus, TimestampNs, TransferRequest, TransportType,
+    BatchId, Clock, EndpointId, MemoryOptions, MrHandle, Notification, PostPath, RdmaParams,
+    SegmentId, SystemClock, TaskStatus, TimestampNs, TransferRequest, TransportType,
     LOCAL_SEGMENT_ID,
 };
 
@@ -24,20 +93,17 @@ struct RegisteredBufferMeta {
     length: u64,
 }
 
-/// High-level RDMA Transfer Engine inspired by Mooncake's TENT engine.
-///
-/// Orchestrates:
-/// - [`ProtocolMachine`] (pure Sans-I/O state machine mirrored in Quint)
-/// - [`DeviceQuota`] (adaptive NIC load balancing)
-/// - [`SegmentManager`] (local/remote memory descriptors & caching)
-/// - [`RdmaBackend`] (simulated or `libibverbs` RDMA data plane)
-/// - [`ControlPlane`] (segment discovery & QP bootstrap handshakes)
+type HandshakeResult = (EndpointId, Result<()>);
+
+/// High-level RDMA Transfer Engine orchestrating the pure Sans-I/O
+/// [`ProtocolMachine`], [`MemorySpace`], [`RdmaBackend`], and [`ControlPlane`].
 pub struct TransferEngine {
     segment_name: String,
     rpc_addr: String,
     params: RdmaParams,
     topology: Topology,
     clock: Arc<dyn Clock>,
+    memory: Arc<dyn MemorySpace>,
     backend: Arc<dyn RdmaBackend>,
     control: Arc<dyn ControlPlane>,
     segments: Arc<SegmentManager>,
@@ -46,26 +112,61 @@ pub struct TransferEngine {
     registered_mrs: Mutex<BTreeMap<u64, RegisteredBufferMeta>>,
     /// Inbound notification queue (from control plane or RDMA notify QP).
     inbound_notifications: Arc<Mutex<Vec<Notification>>>,
+    /// Non-blocking handshake completion channel (eliminates recursive `execute_effects`).
+    handshake_tx: Sender<HandshakeResult>,
+    handshake_rx: Mutex<Receiver<HandshakeResult>>,
+    handshake_driver: Arc<dyn HandshakeDriver>,
 }
 
 struct EngineInner {
     machine: ProtocolMachine,
-    quota: DeviceQuota,
     qp_rr: usize,
     recorder: Option<TraceRecorder>,
 }
 
 impl TransferEngine {
-    /// Create a new `TransferEngine` wired to a backend, control plane, and clock.
+    /// Create a new `TransferEngine` wired to a memory space, RDMA backend,
+    /// control plane, and clock (using [`ThreadedHandshakeDriver`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         segment_name: impl Into<String>,
         machine_id: impl Into<String>,
         rpc_addr: impl Into<String>,
         topology: Topology,
         params: RdmaParams,
+        memory: Arc<dyn MemorySpace>,
         backend: Arc<dyn RdmaBackend>,
         control: Arc<dyn ControlPlane>,
         clock: Arc<dyn Clock>,
+    ) -> Result<Arc<Self>> {
+        Self::with_handshake_driver(
+            segment_name,
+            machine_id,
+            rpc_addr,
+            topology,
+            params,
+            memory,
+            backend,
+            control,
+            clock,
+            Arc::new(ThreadedHandshakeDriver),
+        )
+    }
+
+    /// Create a `TransferEngine` with a custom [`HandshakeDriver`] (e.g.
+    /// [`QueuedHandshakeDriver`] for single-threaded DST).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_handshake_driver(
+        segment_name: impl Into<String>,
+        machine_id: impl Into<String>,
+        rpc_addr: impl Into<String>,
+        topology: Topology,
+        params: RdmaParams,
+        memory: Arc<dyn MemorySpace>,
+        backend: Arc<dyn RdmaBackend>,
+        control: Arc<dyn ControlPlane>,
+        clock: Arc<dyn Clock>,
+        handshake_driver: Arc<dyn HandshakeDriver>,
     ) -> Result<Arc<Self>> {
         let segment_name = segment_name.into();
         let rpc_addr = rpc_addr.into();
@@ -94,11 +195,10 @@ impl TransferEngine {
         };
 
         let mut machine = ProtocolMachine::new(proto_cfg);
-        // Load default self-rails so loopback works immediately
-        machine.state_mut().rails.load_default(&topology, &topology);
+        machine.load_topology(&topology, &topology);
 
-        let quota = DeviceQuota::from_topology(&topology, params.allow_cross_numa);
         let inbound_notifications = Arc::new(Mutex::new(Vec::new()));
+        let (handshake_tx, handshake_rx) = mpsc::channel();
 
         let engine = Arc::new(Self {
             segment_name: segment_name.clone(),
@@ -106,17 +206,20 @@ impl TransferEngine {
             params,
             topology,
             clock,
+            memory,
             backend: Arc::clone(&backend),
             control: Arc::clone(&control),
             segments,
             inner: Mutex::new(EngineInner {
                 machine,
-                quota,
                 qp_rr: 0,
                 recorder: None,
             }),
             registered_mrs: Mutex::new(BTreeMap::new()),
             inbound_notifications: Arc::clone(&inbound_notifications),
+            handshake_tx,
+            handshake_rx: Mutex::new(handshake_rx),
+            handshake_driver,
         });
 
         // Register control-plane bootstrap handler (passive side of QP handshake)
@@ -130,7 +233,7 @@ impl TransferEngine {
             Arc::new(move |req: BootstrapDesc| {
                 let local_nic = topo_for_bs
                     .get_nic_id(&req.peer_nic_name)
-                    .ok_or_else(|| MagnumError::DeviceNotFound(req.peer_nic_name.clone()))?;
+                    .ok_or_else(|| MagnumError::NotFound(format!("device {}", req.peer_nic_name)))?;
                 let passive_ep_id = EndpointId(
                     next_passive_ep.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
                 );
@@ -165,19 +268,20 @@ impl TransferEngine {
             }),
         );
 
-        // Publish initial local segment descriptor
         control.publish_segment(local_desc)?;
 
         Ok(engine)
     }
 
     /// Convenience constructor using [`SystemClock`].
+    #[allow(clippy::too_many_arguments)]
     pub fn with_system_clock(
         segment_name: impl Into<String>,
         machine_id: impl Into<String>,
         rpc_addr: impl Into<String>,
         topology: Topology,
         params: RdmaParams,
+        memory: Arc<dyn MemorySpace>,
         backend: Arc<dyn RdmaBackend>,
         control: Arc<dyn ControlPlane>,
     ) -> Result<Arc<Self>> {
@@ -187,6 +291,7 @@ impl TransferEngine {
             rpc_addr,
             topology,
             params,
+            memory,
             backend,
             control,
             Arc::new(SystemClock::new()),
@@ -216,24 +321,38 @@ impl TransferEngine {
     }
 
     /// Verify all formal protocol safety invariants on the live engine state.
-    pub fn check_invariants(&self) -> Result<()> {
+    pub fn check_invariants(&self) -> std::result::Result<(), InvariantViolation> {
         let inner = self.inner.lock().unwrap();
         inner.machine.check_invariants()
     }
 
+    /// Snapshot of active counts `(queued_slices, inflight_slices, sieve_waiting, total_active_quota_bytes)`
+    /// for quiescence and liveness assertions in DST.
+    pub fn active_resource_counts(&self) -> (usize, usize, usize, u64) {
+        let inner = self.inner.lock().unwrap();
+        let st = inner.machine.state();
+        let quota_sum: u64 = st.quota.devices.values().map(|d| d.active_bytes).sum();
+        (
+            st.queued_slices.len(),
+            st.inflight_slices.len(),
+            st.sieve.waiting_len(),
+            quota_sum,
+        )
+    }
+
     // =========================================================================
-    // Memory management (mirrors TENT allocateLocalMemory / registerLocalMemory)
+    // Memory management (delegated to `MemorySpace` + `RdmaBackend::register_memory`)
     // =========================================================================
 
     pub fn allocate_local_memory(&self, size: usize, options: MemoryOptions) -> Result<u64> {
-        let addr = self.backend.allocate_buffer(size)?;
+        let addr = self.memory.allocate(size)?;
         self.register_local_memory(addr, size as u64, options)?;
         Ok(addr)
     }
 
     pub fn free_local_memory(&self, addr: u64) -> Result<()> {
         let _ = self.unregister_local_memory(addr);
-        self.backend.free_buffer(addr)
+        self.memory.free(addr)
     }
 
     pub fn register_local_memory(
@@ -262,7 +381,8 @@ impl TransferEngine {
                 internal: options.internal,
             });
         });
-        self.control.publish_segment((*self.segments.local()).clone())?;
+        self.control
+            .publish_segment((*self.segments.local()).clone())?;
         Ok(())
     }
 
@@ -272,27 +392,28 @@ impl TransferEngine {
             .lock()
             .unwrap()
             .remove(&addr)
-            .ok_or(MagnumError::BufferOutOfBounds { addr, length: 0 })?;
+            .ok_or_else(|| MagnumError::NotFound(format!("registered buffer at {addr:#x}")))?;
         self.backend.unregister_memory(meta.handle)?;
         self.segments.update_local(|desc| {
             desc.memory
                 .buffers
                 .retain(|b| !(b.addr == meta.addr && b.length == meta.length));
         });
-        self.control.publish_segment((*self.segments.local()).clone())?;
+        self.control
+            .publish_segment((*self.segments.local()).clone())?;
         Ok(())
     }
 
     pub fn write_local_buffer(&self, addr: u64, offset: usize, data: &[u8]) -> Result<()> {
-        self.backend.write_buffer(addr, offset, data)
+        self.memory.write(addr, offset, data)
     }
 
     pub fn read_local_buffer(&self, addr: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
-        self.backend.read_buffer(addr, offset, len)
+        self.memory.read(addr, offset, len)
     }
 
     // =========================================================================
-    // Segment management (mirrors TENT openSegment / closeSegment)
+    // Segment management
     // =========================================================================
 
     pub fn open_segment(&self, segment_name: &str) -> Result<SegmentId> {
@@ -304,11 +425,7 @@ impl TransferEngine {
         let seg_id = self.segments.open_remote(desc);
         {
             let mut inner = self.inner.lock().unwrap();
-            inner
-                .machine
-                .state_mut()
-                .rails
-                .load_default(&self.topology, &remote_topo);
+            inner.machine.load_topology(&self.topology, &remote_topo);
         }
         Ok(seg_id)
     }
@@ -322,14 +439,15 @@ impl TransferEngine {
     }
 
     // =========================================================================
-    // Batch & Transfer API (mirrors TENT allocateBatch / submitTransfer / status)
+    // Batch & Transfer API
     // =========================================================================
 
     pub fn allocate_batch(&self, max_size: usize) -> Result<BatchId> {
         let mut inner = self.inner.lock().unwrap();
-        let next_id = BatchId(inner.machine.state().next_batch_id);
-        let _ = Self::apply_action(&mut inner, EngineAction::AllocateBatch { max_size })?;
-        Ok(next_id)
+        let outcome = Self::apply_action(&mut inner, EngineAction::AllocateBatch { max_size })?;
+        outcome
+            .created_batch
+            .ok_or_else(|| MagnumError::InvalidState("AllocateBatch did not return BatchId".into()))
     }
 
     pub fn free_batch(&self, batch_id: BatchId) -> Result<()> {
@@ -362,26 +480,25 @@ impl TransferEngine {
         requests: Vec<TransferRequest>,
         notification: Option<(SegmentId, Notification)>,
     ) -> Result<()> {
-        // Validate local & remote buffer bounds upfront
         let local_seg = self.segments.local();
         for req in &requests {
             if req.length > 0 && local_seg.find_buffer(req.source_addr, req.length).is_none() {
-                return Err(MagnumError::BufferOutOfBounds {
-                    addr: req.source_addr,
-                    length: req.length,
-                });
+                return Err(MagnumError::NotFound(format!(
+                    "local buffer out of bounds: addr={:#x}, length={}",
+                    req.source_addr, req.length
+                )));
             }
             let target_seg = self.segments.get(req.target_id)?;
             if req.length > 0 && target_seg.find_buffer(req.target_addr, req.length).is_none() {
-                return Err(MagnumError::BufferOutOfBounds {
-                    addr: req.target_addr,
-                    length: req.length,
-                });
+                return Err(MagnumError::NotFound(format!(
+                    "remote buffer out of bounds: addr={:#x}, length={}",
+                    req.target_addr, req.length
+                )));
             }
         }
 
         let now_ns = self.clock.now_ns();
-        let effects = {
+        let outcome = {
             let mut inner = self.inner.lock().unwrap();
             Self::apply_action(
                 &mut inner,
@@ -393,7 +510,7 @@ impl TransferEngine {
                 },
             )?
         };
-        self.execute_effects(effects)?;
+        self.execute_effects(outcome.effects)?;
         Ok(())
     }
 
@@ -420,38 +537,48 @@ impl TransferEngine {
     }
 
     // =========================================================================
-    // Driving loop: poll CQ, handle timeouts, schedule slices, reclaim endpoints
+    // Non-blocking progress loop: handshakes -> timeouts -> CQs -> schedule -> reclaim
     // =========================================================================
 
     /// Execute one non-blocking progress iteration of the transfer engine.
     pub fn poll_once(&self) -> Result<()> {
         let now_ns = self.clock.now_ns();
 
-        // 1. Check software timeouts for inflight slices
-        let timed_out: Vec<SliceId> = {
+        // 1. Drain completed async handshakes (no recursive execute_effects)
+        let finished_handshakes: Vec<HandshakeResult> = {
+            let rx = self.handshake_rx.lock().unwrap();
+            let mut list = Vec::new();
+            while let Ok(res) = rx.try_recv() {
+                list.push(res);
+            }
+            list
+        };
+        for (ep_id, res) in finished_handshakes {
+            let action = match res {
+                Ok(()) => EngineAction::EndpointConnected { ep_id },
+                Err(_) => EngineAction::EndpointConnectFailed { ep_id, now_ns },
+            };
+            let outcome = {
+                let mut inner = self.inner.lock().unwrap();
+                Self::apply_action(&mut inner, action)?
+            };
+            self.execute_effects(outcome.effects)?;
+        }
+
+        // 2. Check software timeouts (O(inflight))
+        let timed_out = {
             let inner = self.inner.lock().unwrap();
-            let timeout_ns = inner.machine.state().config.slice_timeout_ns;
-            inner
-                .machine
-                .state()
-                .slices
-                .values()
-                .filter(|s| {
-                    matches!(s.state, SliceState::Inflight { .. })
-                        && now_ns.saturating_sub(s.enqueue_ts) >= timeout_ns
-                })
-                .map(|s| s.id)
-                .collect()
+            inner.machine.timed_out_slice_ids(now_ns)
         };
         for slice_id in timed_out {
-            let effects = {
+            let outcome = {
                 let mut inner = self.inner.lock().unwrap();
                 Self::apply_action(&mut inner, EngineAction::TimeoutSlice { slice_id, now_ns })?
             };
-            self.execute_effects(effects)?;
+            self.execute_effects(outcome.effects)?;
         }
 
-        // 2. Poll RDMA CQ completions
+        // 3. Poll RDMA CQ completions
         let completions = self.backend.poll_cq(64)?;
         for wc in completions {
             let action = match wc.status {
@@ -472,92 +599,74 @@ impl TransferEngine {
                     }
                 }
             };
-            let effects = {
+            let outcome = {
                 let mut inner = self.inner.lock().unwrap();
                 Self::apply_action(&mut inner, action)?
             };
-            self.execute_effects(effects)?;
+            self.execute_effects(outcome.effects)?;
         }
 
-        // 3. Schedule Queued slices onto Ready endpoints (creating/handshaking endpoints as needed)
-        let queued_slices: Vec<(SliceId, u64, SegmentId, u64, u64)> = {
+        // 4. Schedule Queued slices (O(queued))
+        let queued = {
             let inner = self.inner.lock().unwrap();
             inner
                 .machine
-                .state()
-                .slices
-                .values()
-                .filter(|s| s.state == SliceState::Queued)
-                .map(|s| (s.id, s.source_addr, s.target_segment, s.target_addr, s.length))
-                .collect()
+                .queued_slice_ids()
+                .into_iter()
+                .filter_map(|sid| {
+                    let s = inner.machine.state().slices.get(&sid)?;
+                    Some((sid, s.source_addr, s.target_segment, s.target_addr, s.length))
+                })
+                .collect::<Vec<_>>()
         };
 
-        for (slice_id, src_addr, target_seg_id, dst_addr, length) in queued_slices {
+        for (slice_id, src_addr, target_seg_id, dst_addr, length) in queued {
             let path = self.select_route(src_addr, target_seg_id, dst_addr, length, now_ns)?;
-            let ep_id = self.ensure_ready_endpoint(path, now_ns)?;
-            if let Some(ep_id) = ep_id {
-                let effects = {
-                    let mut inner = self.inner.lock().unwrap();
-                    let num_qps = inner.machine.state().config.num_qps_per_endpoint;
-                    let max_wr = inner.machine.state().config.max_qp_wr;
-                    let start_qp = inner.qp_rr % num_qps;
-                    inner.qp_rr = inner.qp_rr.wrapping_add(1);
-
-                    // Pick first QP with free WR slot
-                    let chosen_qp = (0..num_qps)
-                        .map(|i| (start_qp + i) % num_qps)
-                        .find(|&q| {
-                            inner
-                                .machine
-                                .state()
-                                .endpoints
-                                .get(&ep_id)
-                                .map(|ep| {
-                                    ep.status == EndpointStatus::Ready && ep.qp_wr_depth[q] < max_wr
-                                })
-                                .unwrap_or(false)
-                        });
-
-                    if let Some(qp_index) = chosen_qp {
-                        Self::apply_action(
-                            &mut inner,
-                            EngineAction::ScheduleSlice {
-                                slice_id,
-                                ep_id,
-                                qp_index,
-                                now_ns,
-                            },
-                        )?
-                    } else {
+            let effects = {
+                let mut inner = self.inner.lock().unwrap();
+                match inner.machine.active_endpoint_for(&path) {
+                    Some((ep_id, EndpointStatus::Ready)) => {
+                        let start_qp = inner.qp_rr;
+                        inner.qp_rr = inner.qp_rr.wrapping_add(1);
+                        if let Some(qp_index) = inner.machine.find_ready_qp(ep_id, start_qp) {
+                            Self::apply_action(
+                                &mut inner,
+                                EngineAction::ScheduleSlice {
+                                    slice_id,
+                                    ep_id,
+                                    qp_index,
+                                    now_ns,
+                                },
+                            )?
+                            .effects
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Some((_, EndpointStatus::Handshaking)) => {
+                        // Handshake already in flight; slice stays queued until it completes.
                         Vec::new()
                     }
-                };
-                self.execute_effects(effects)?;
-            }
+                    None | Some((_, EndpointStatus::Reset)) => {
+                        Self::apply_action(&mut inner, EngineAction::CreateEndpoint { path })?
+                            .effects
+                    }
+                }
+            };
+            self.execute_effects(effects)?;
         }
 
-        // 4. Reclaim drained waiting endpoints (SIEVE deferred reclamation)
-        let reclaimable: Vec<EndpointId> = {
+        // 5. Reclaim & GC drained waiting endpoints (O(waiting))
+        let reclaimable = {
             let inner = self.inner.lock().unwrap();
-            let st = inner.machine.state();
-            st.sieve
-                .waiting_ids()
-                .iter()
-                .copied()
-                .filter(|id| {
-                    st.endpoints
-                        .get(id)
-                        .map(|ep| ep.inflight_count == 0)
-                        .unwrap_or(false)
-                })
-                .collect()
+            inner.machine.reclaimable_endpoint_ids()
         };
         for ep_id in reclaimable {
-            let effects = {
+            let outcome = {
                 let mut inner = self.inner.lock().unwrap();
                 Self::apply_action(&mut inner, EngineAction::ReclaimEndpoint { ep_id })?
             };
-            self.execute_effects(effects)?;
+            self.execute_effects(outcome.effects)?;
         }
 
         Ok(())
@@ -575,7 +684,7 @@ impl TransferEngine {
             if Instant::now() >= deadline {
                 return Ok(status);
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_micros(200));
         }
     }
 
@@ -607,125 +716,27 @@ impl TransferEngine {
             .topology
             .preferred_nics(dst_loc, self.params.allow_cross_numa);
 
-        let mut inner = self.inner.lock().unwrap();
-        // Filter local candidates that have at least one healthy rail to a remote candidate
-        let healthy_locals: Vec<NicId> = local_cands
-            .iter()
-            .copied()
-            .filter(|&l| {
-                remote_cands
-                    .iter()
-                    .any(|&r| inner.machine.state().rails.is_available_at(l, r, now_ns))
-            })
-            .collect();
-
-        let pick_from = if !healthy_locals.is_empty() {
-            healthy_locals
-        } else {
-            local_cands
-        };
-
-        let local_nic = inner.quota.allocate_from(length, &pick_from)?;
-        let remote_nic = inner
+        let inner = self.inner.lock().unwrap();
+        inner
             .machine
-            .state_mut()
-            .rails
-            .find_best_remote_nic(local_nic, &remote_cands, now_ns)
-            .or_else(|| remote_cands.first().copied())
-            .ok_or_else(|| MagnumError::DeviceNotFound("no remote RDMA NIC available".into()))?;
-
-        Ok(PostPath {
-            local_nic,
-            remote_segment: target_seg_id,
-            remote_nic,
-        })
+            .select_route(&local_cands, target_seg_id, &remote_cands, length, now_ns)
+            .ok_or_else(|| MagnumError::NotFound("no RDMA route available".into()))
     }
 
-    fn ensure_ready_endpoint(
-        &self,
-        path: PostPath,
-        now_ns: TimestampNs,
-    ) -> Result<Option<EndpointId>> {
-        let existing = {
-            let mut inner = self.inner.lock().unwrap();
-            let ep_id = inner.machine.state_mut().sieve.get(&path);
-            ep_id.map(|id| {
-                let st = inner
-                    .machine
-                    .state()
-                    .endpoints
-                    .get(&id)
-                    .map(|e| e.status)
-                    .unwrap_or(EndpointStatus::Reset);
-                (id, st)
-            })
-        };
-
-        if let Some((ep_id, EndpointStatus::Ready)) = existing {
-            return Ok(Some(ep_id));
-        }
-
-        if let Some((ep_id, EndpointStatus::Handshaking)) = existing {
-            return Ok(Some(ep_id).filter(|_| false));
-        }
-
-        // Create a new endpoint and execute its handshake effect synchronously
-        let (ep_id, effects) = {
-            let mut inner = self.inner.lock().unwrap();
-            let ep_id = EndpointId(inner.machine.state().next_endpoint_id);
-            let effects =
-                Self::apply_action(&mut inner, EngineAction::CreateEndpoint { path })?;
-            (ep_id, effects)
-        };
-        self.execute_effects(effects)?;
-
-        // Check if handshake succeeded
-        let is_ready = {
-            let inner = self.inner.lock().unwrap();
-            inner
-                .machine
-                .state()
-                .endpoints
-                .get(&ep_id)
-                .map(|e| e.status == EndpointStatus::Ready)
-                .unwrap_or(false)
-        };
-        if is_ready {
-            Ok(Some(ep_id))
-        } else {
-            let _ = now_ns;
-            Ok(None)
-        }
-    }
-
-    fn apply_action(inner: &mut EngineInner, action: EngineAction) -> Result<Vec<EngineEffect>> {
-        let effects = inner.machine.step(action.clone())?;
+    fn apply_action(inner: &mut EngineInner, action: EngineAction) -> Result<StepOutcome> {
+        let outcome = inner.machine.step(action.clone())?;
         if let Some(rec) = inner.recorder.as_mut() {
             rec.record_step(&action, inner.machine.state());
         }
-        Ok(effects)
+        Ok(outcome)
     }
 
+    /// Flat, non-recursive effect executor.
     fn execute_effects(&self, effects: Vec<EngineEffect>) -> Result<()> {
         for effect in effects {
             match effect {
                 EngineEffect::InitiateHandshake { ep_id, path } => {
-                    let res = self.perform_handshake(ep_id, path);
-                    let now_ns = self.clock.now_ns();
-                    let next_effects = {
-                        let mut inner = self.inner.lock().unwrap();
-                        match res {
-                            Ok(()) => Self::apply_action(
-                                &mut inner,
-                                EngineAction::EndpointConnected { ep_id },
-                            )?,
-                            Err(_) => Self::apply_action(
-                                &mut inner,
-                                EngineAction::EndpointConnectFailed { ep_id, now_ns },
-                            )?,
-                        }
-                    };
-                    self.execute_effects(next_effects)?;
+                    self.spawn_handshake(ep_id, path);
                 }
 
                 EngineEffect::PostRdmaWr {
@@ -745,7 +756,7 @@ impl TransferEngine {
                             .state()
                             .endpoints
                             .get(&ep_id)
-                            .ok_or(MagnumError::EndpointNotFound(ep_id))?
+                            .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?
                             .path
                     };
                     let local_seg = self.segments.local();
@@ -753,16 +764,18 @@ impl TransferEngine {
                     let lkey = local_seg
                         .find_buffer(source_addr, length)
                         .and_then(|b| b.lkey_for(path.local_nic))
-                        .ok_or(MagnumError::BufferOutOfBounds {
-                            addr: source_addr,
-                            length,
+                        .ok_or_else(|| {
+                            MagnumError::NotFound(format!(
+                                "lkey for {source_addr:#x} len={length}"
+                            ))
                         })?;
                     let rkey = remote_seg
                         .find_buffer(target_addr, length)
                         .and_then(|b| b.rkey_for(path.remote_nic))
-                        .ok_or(MagnumError::BufferOutOfBounds {
-                            addr: target_addr,
-                            length,
+                        .ok_or_else(|| {
+                            MagnumError::NotFound(format!(
+                                "rkey for {target_addr:#x} len={length}"
+                            ))
                         })?;
 
                     self.backend.post_rdma(RdmaWr {
@@ -789,16 +802,6 @@ impl TransferEngine {
                     self.backend.destroy_endpoint_qps(ep_id)?;
                 }
 
-                EngineEffect::ReleaseQuota {
-                    local_nic,
-                    length,
-                    latency_ns,
-                } => {
-                    let mut inner = self.inner.lock().unwrap();
-                    let lat_sec = latency_ns.map(|ns| (ns as f64) / 1e9);
-                    inner.quota.release(local_nic, length, lat_sec);
-                }
-
                 EngineEffect::SendNotification {
                     target_segment,
                     notification,
@@ -812,56 +815,65 @@ impl TransferEngine {
         Ok(())
     }
 
-    fn perform_handshake(&self, ep_id: EndpointId, path: PostPath) -> Result<()> {
+    fn spawn_handshake(&self, ep_id: EndpointId, path: PostPath) {
+        let tx = self.handshake_tx.clone();
+        let backend = Arc::clone(&self.backend);
+        let control = Arc::clone(&self.control);
+        let segments = Arc::clone(&self.segments);
+        let topology = self.topology.clone();
+        let segment_name = self.segment_name.clone();
         let num_qps = self.params.endpoint.qp_mul_factor.max(1);
-        let (local_qp_nums, local_notify_qp) =
-            self.backend
-                .create_endpoint_qps(ep_id, path.local_nic, num_qps)?;
 
-        let local_nic_name = self
-            .topology
-            .get_nic(path.local_nic)
-            .ok_or(MagnumError::NicNotFound(path.local_nic))?
-            .name
-            .clone();
+        self.handshake_driver.drive(Box::new(move || {
+            let res = (|| -> Result<()> {
+                let (local_qp_nums, local_notify_qp) =
+                    backend.create_endpoint_qps(ep_id, path.local_nic, num_qps)?;
 
-        let target_seg = self.segments.get(path.remote_segment)?;
-        let peer_nic_name = target_seg
-            .memory
-            .topology
-            .get_nic(path.remote_nic)
-            .ok_or(MagnumError::NicNotFound(path.remote_nic))?
-            .name
-            .clone();
+                let local_nic_name = topology
+                    .get_nic(path.local_nic)
+                    .ok_or_else(|| MagnumError::NotFound(format!("nic {:?}", path.local_nic)))?
+                    .name
+                    .clone();
 
-        let (peer_qp_nums, peer_notify_qp) = if path.remote_segment == LOCAL_SEGMENT_ID {
-            (local_qp_nums, local_notify_qp)
-        } else {
-            let req = BootstrapDesc {
-                local_segment_name: self.segment_name.clone(),
-                local_nic_name,
-                peer_segment_name: target_seg.name.clone(),
-                peer_nic_name: peer_nic_name.clone(),
-                qp_nums: local_qp_nums,
-                notify_qp_num: local_notify_qp,
-                reply_msg: String::new(),
-            };
-            let reply = self
-                .control
-                .bootstrap_rdma(&target_seg.memory.rpc_server_addr, req)?;
-            if !reply.reply_msg.is_empty() {
-                return Err(MagnumError::ControlPlane(reply.reply_msg));
-            }
-            (reply.qp_nums, reply.notify_qp_num)
-        };
+                let target_seg = segments.get(path.remote_segment)?;
+                let peer_nic_name = target_seg
+                    .memory
+                    .topology
+                    .get_nic(path.remote_nic)
+                    .ok_or_else(|| MagnumError::NotFound(format!("nic {:?}", path.remote_nic)))?
+                    .name
+                    .clone();
 
-        self.backend.connect_endpoint_qps(
-            ep_id,
-            &target_seg.name,
-            &peer_nic_name,
-            &peer_qp_nums,
-            peer_notify_qp,
-        )?;
-        Ok(())
+                let (peer_qp_nums, peer_notify_qp) = if path.remote_segment == LOCAL_SEGMENT_ID {
+                    (local_qp_nums, local_notify_qp)
+                } else {
+                    let req = BootstrapDesc {
+                        local_segment_name: segment_name,
+                        local_nic_name,
+                        peer_segment_name: target_seg.name.clone(),
+                        peer_nic_name: peer_nic_name.clone(),
+                        qp_nums: local_qp_nums,
+                        notify_qp_num: local_notify_qp,
+                        reply_msg: String::new(),
+                    };
+                    let reply =
+                        control.bootstrap_rdma(&target_seg.memory.rpc_server_addr, req)?;
+                    if !reply.reply_msg.is_empty() {
+                        return Err(MagnumError::ControlPlane(reply.reply_msg));
+                    }
+                    (reply.qp_nums, reply.notify_qp_num)
+                };
+
+                backend.connect_endpoint_qps(
+                    ep_id,
+                    &target_seg.name,
+                    &peer_nic_name,
+                    &peer_qp_nums,
+                    peer_notify_qp,
+                )?;
+                Ok(())
+            })();
+            let _ = tx.send((ep_id, res));
+        }));
     }
 }

@@ -1,9 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use magnum::backend::sim::SimRdmaFabric;
-use magnum::control::{InMemoryControlPlane, TcpControlClient, TcpControlServer};
-use magnum::segment::{BootstrapDesc, SegmentDesc};
+use magnum::backend::sim::{SimRdmaBackend, SimRdmaFabric};
+use magnum::control::{InMemoryControlPlane, TcpControlPlane};
 use magnum::topology::Topology;
 use magnum::{
     MemoryOptions, NicId, Notification, OpCode, RdmaParams, TransferEngine, TransferRequest,
@@ -16,8 +15,8 @@ fn make_two_node_cluster(
 ) -> (
     Arc<TransferEngine>,
     Arc<TransferEngine>,
-    Arc<magnum::backend::sim::SimRdmaBackend>,
-    Arc<magnum::backend::sim::SimRdmaBackend>,
+    Arc<SimRdmaBackend>,
+    Arc<SimRdmaBackend>,
 ) {
     let fabric = SimRdmaFabric::new();
     let control = InMemoryControlPlane::new();
@@ -34,6 +33,7 @@ fn make_two_node_cluster(
         "sim://node-a:9000",
         topo_a,
         params.clone(),
+        backend_a.memory_space(),
         backend_a.clone(),
         control.clone(),
         clock.clone(),
@@ -46,6 +46,7 @@ fn make_two_node_cluster(
         "sim://node-b:9000",
         topo_b,
         params,
+        backend_b.memory_space(),
         backend_b.clone(),
         control,
         clock,
@@ -59,7 +60,7 @@ fn make_two_node_cluster(
 fn multi_node_write_read_and_notification() {
     let clock = Arc::new(VirtualClock::new(100));
     let mut params = RdmaParams::default();
-    params.workers.block_size = 16 * 1024; // 16 KB slices -> 4 slices for 64 KB
+    params.workers.block_size = 16 * 1024;
     let (node_a, node_b, _, _) = make_two_node_cluster(params, clock);
     node_a.enable_trace_recording();
 
@@ -79,7 +80,6 @@ fn multi_node_write_read_and_notification() {
 
     let seg_b = node_a.open_segment("node-b").unwrap();
 
-    // 1. RDMA Write with attached batch completion notification
     let write_batch = node_a.allocate_batch(4).unwrap();
     let notif = Notification {
         name: "kv-cache-ready".into(),
@@ -111,7 +111,6 @@ fn multi_node_write_read_and_notification() {
     assert_eq!(received, vec![notif]);
     node_a.free_batch(write_batch).unwrap();
 
-    // 2. RDMA Read back into readback_addr
     let read_batch = node_a.allocate_batch(4).unwrap();
     node_a
         .submit_transfer(
@@ -160,7 +159,6 @@ fn transient_wqe_error_retries_and_succeeds() {
     let data = vec![0xABu8; 16384];
     node_a.write_local_buffer(src, 0, &data).unwrap();
 
-    // Inject 2 transient WQE failures
     backend_a.configure_faults(|f| {
         f.fail_next_wqes = 2;
     });
@@ -204,7 +202,6 @@ fn rail_down_triggers_circuit_breaker_and_failover() {
     let data = vec![0x5Au8; 8192];
     node_a.write_local_buffer(src, 0, &data).unwrap();
 
-    // Bring down rail (mlx5_0 -> node-b/mlx5_0); traffic must fail over to healthy rails!
     backend_a.configure_faults(|f| {
         f.down_rails
             .insert((NicId(0), "node-b".to_string(), NicId(0)));
@@ -245,7 +242,6 @@ fn software_timeout_with_virtual_clock() {
         .allocate_local_memory(4096, MemoryOptions::default())
         .unwrap();
 
-    // Stall completions to trigger deterministic software timeout
     backend_a.configure_faults(|f| {
         f.stall_completions = true;
     });
@@ -265,8 +261,11 @@ fn software_timeout_with_virtual_clock() {
         )
         .unwrap();
 
-    // First poll schedules slice onto endpoint (now inflight)
-    node_a.poll_once().unwrap();
+    // Drive async handshake + slice scheduling until slice is inflight
+    for _ in 0..20 {
+        node_a.poll_once().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(
         node_a.get_overall_status(batch).unwrap().status,
         TransferStatus::Pending
@@ -275,7 +274,6 @@ fn software_timeout_with_virtual_clock() {
     // Advance virtual clock past slice_timeout_ns
     clock.advance(5_000);
     node_a.poll_once().unwrap();
-    // Drain flushed CQ completion idempotently
     node_a.poll_once().unwrap();
 
     assert_eq!(
@@ -286,61 +284,75 @@ fn software_timeout_with_virtual_clock() {
 }
 
 #[test]
-fn tcp_control_plane_roundtrip() {
-    let topo = Topology::synthetic(2, 1, 100);
-    let desc = SegmentDesc::new("tcp-node", "m1", topo, "127.0.0.1:0");
-    let desc_for_srv = desc.clone();
-    let received_notifs = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let notifs_for_srv = Arc::clone(&received_notifs);
+fn transfer_engine_over_real_tcp_control_plane() {
+    let fabric = SimRdmaFabric::new();
+    let cp_a = TcpControlPlane::start("127.0.0.1:0").unwrap();
+    let cp_b = TcpControlPlane::start("127.0.0.1:0").unwrap();
 
-    let server = TcpControlServer::start(
-        "127.0.0.1:0",
-        Arc::new(move || desc_for_srv.clone()),
-        Arc::new(|req: BootstrapDesc| {
-            Ok(BootstrapDesc {
-                local_segment_name: "tcp-node".into(),
-                local_nic_name: req.peer_nic_name,
-                peer_segment_name: req.local_segment_name,
-                peer_nic_name: req.local_nic_name,
-                qp_nums: vec![700, 701],
-                notify_qp_num: 799,
-                reply_msg: String::new(),
-            })
-        }),
-        Arc::new(move |n: Notification| {
-            notifs_for_srv.lock().unwrap().push(n);
-            Ok(())
-        }),
+    cp_a.register_peer_addr("tcp-b", cp_b.local_addr());
+    cp_b.register_peer_addr("tcp-a", cp_a.local_addr());
+
+    let topo_a = Topology::synthetic(2, 1, 100);
+    let topo_b = Topology::synthetic(2, 1, 100);
+    let backend_a = fabric.attach_node("tcp-a", &topo_a);
+    let backend_b = fabric.attach_node("tcp-b", &topo_b);
+
+    let addr_a = cp_a.local_addr().to_string();
+    let addr_b = cp_b.local_addr().to_string();
+
+    let node_a = TransferEngine::with_system_clock(
+        "tcp-a",
+        "m-a",
+        addr_a,
+        topo_a,
+        RdmaParams::default(),
+        backend_a.memory_space(),
+        backend_a,
+        cp_a,
     )
     .unwrap();
 
-    let fetched = TcpControlClient::get_segment_desc(server.addr()).unwrap();
-    assert_eq!(fetched.name, "tcp-node");
-
-    let reply = TcpControlClient::bootstrap_rdma(
-        server.addr(),
-        BootstrapDesc {
-            local_segment_name: "client".into(),
-            local_nic_name: "mlx5_0".into(),
-            peer_segment_name: "tcp-node".into(),
-            peer_nic_name: "mlx5_0".into(),
-            qp_nums: vec![100, 101],
-            notify_qp_num: 199,
-            reply_msg: String::new(),
-        },
+    let node_b = TransferEngine::with_system_clock(
+        "tcp-b",
+        "m-b",
+        addr_b,
+        topo_b,
+        RdmaParams::default(),
+        backend_b.memory_space(),
+        backend_b,
+        cp_b,
     )
     .unwrap();
-    assert_eq!(reply.qp_nums, vec![700, 701]);
 
-    TcpControlClient::send_notify(
-        server.addr(),
-        Notification {
-            name: "ping".into(),
-            msg: "hello".into(),
-        },
-    )
-    .unwrap();
-    assert_eq!(received_notifs.lock().unwrap().len(), 1);
+    let src = node_a
+        .allocate_local_memory(8192, MemoryOptions::default())
+        .unwrap();
+    let dst = node_b
+        .allocate_local_memory(8192, MemoryOptions::default())
+        .unwrap();
+    let payload = vec![0xCDu8; 8192];
+    node_a.write_local_buffer(src, 0, &payload).unwrap();
+
+    // Segment discovery and QP bootstrap both traverse real TCP sockets
+    let seg_b = node_a.open_segment("tcp-b").unwrap();
+    let batch = node_a.allocate_batch(1).unwrap();
+    node_a
+        .submit_transfer(
+            batch,
+            vec![TransferRequest {
+                opcode: OpCode::Write,
+                source_addr: src,
+                target_id: seg_b,
+                target_addr: dst,
+                length: 8192,
+            }],
+        )
+        .unwrap();
+
+    let st = node_a.wait_batch(batch, Duration::from_secs(2)).unwrap();
+    assert_eq!(st.status, TransferStatus::Completed);
+    assert_eq!(node_b.read_local_buffer(dst, 0, 8192).unwrap(), payload);
+    node_a.check_invariants().unwrap();
 }
 
 #[cfg(feature = "ibverbs")]

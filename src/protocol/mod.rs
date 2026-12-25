@@ -9,7 +9,7 @@ pub mod itf;
 pub mod machine;
 pub mod state;
 
-pub use action::{EngineAction, EngineEffect};
+pub use action::{EngineAction, EngineEffect, StepOutcome};
 pub use machine::ProtocolMachine;
 pub use state::{
     BatchRecord, EndpointRecord, EndpointStatus, EngineState, ProtocolConfig, SliceRecord,

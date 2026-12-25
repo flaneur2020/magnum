@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quint:
+    name: Quint Formal Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Quint
+        run: npm install -g @informalsystems/quint
+
+      - name: Typecheck specification
+        run: quint typecheck quint/rdma_transfer_engine.qnt
+
+      - name: Run Quint scenario tests
+        run: quint test quint/rdma_transfer_engine.qnt
+
+      - name: Check safety invariants
+        run: quint run quint/rdma_transfer_engine.qnt --invariant=all_invariants --max-samples=2000 --max-steps=40
+
+      - name: Verify MBT coverage observations are reachable
+        run: |
+          for obs in obs_sieve_evict_while_inflight obs_partial_fail_then_ok obs_rail_paused obs_timeout_occurred; do
+            quint run quint/rdma_transfer_engine.qnt --invariant=all_invariants --observation="$obs" --max-samples=5000 --max-steps=45
+          done
+
+  rust:
+    name: Rust & ITF Conformance Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Quint and libibverbs
+        run: |
+          npm install -g @informalsystems/quint
+          sudo apt-get update && sudo apt-get install -y libibverbs1
+
+      - name: Run unit, integration, and Quint ITF conformance tests
+        run: cargo test --features ibverbs
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings

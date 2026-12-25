@@ -1,19 +1,23 @@
 use std::collections::BTreeMap;
 
-use crate::error::{Result, MagnumError};
-use crate::protocol::action::{EngineAction, EngineEffect};
+use crate::error::{InvariantViolation, MagnumError, Result};
+use crate::protocol::action::{EngineAction, EngineEffect, StepOutcome};
 use crate::protocol::state::{
     BatchRecord, EndpointRecord, EndpointStatus, EngineState, ProtocolConfig, SliceRecord,
     SliceState, TaskRecord,
 };
+use crate::topology::Topology;
 use crate::types::{
-    BatchId, EndpointId, SliceId, TaskId, TaskStatus, TimestampNs, TransferStatus,
+    BatchId, EndpointId, NicId, PostPath, SegmentId, SliceId, TaskId, TaskStatus, TimestampNs,
+    TransferStatus,
 };
 
 /// Pure, deterministic protocol state machine for the RDMA transfer engine.
 ///
-/// Mirrors `quint/rdma_transfer_engine.qnt` 1-to-1 and supports runtime
-/// invariant verification via [`ProtocolMachine::check_invariants`].
+/// Encapsulates all protocol state (`sieve`, `rails`, `quota`, slice indexes,
+/// and endpoints) without exposing `state_mut()`. Mirrors
+/// `quint/rdma_transfer_engine.qnt` 1-to-1 and supports runtime invariant
+/// verification via [`ProtocolMachine::check_invariants`].
 #[derive(Debug, Clone)]
 pub struct ProtocolMachine {
     state: EngineState,
@@ -30,21 +34,136 @@ impl ProtocolMachine {
         Self { state }
     }
 
+    /// Read-only view of the protocol state (for observability and Quint conformance).
     pub fn state(&self) -> &EngineState {
         &self.state
     }
 
-    pub fn state_mut(&mut self) -> &mut EngineState {
-        &mut self.state
+    /// Configure local device quota and rail monitor from local & remote topologies.
+    pub fn load_topology(&mut self, local: &Topology, remote: &Topology) {
+        self.state.quota.load_topology(local);
+        self.state.rails.load_default(local, remote);
+    }
+
+    /// Pure read-only route selection combining `DeviceQuota` and `RailMonitor`.
+    /// Does NOT mutate quota; quota is debited atomically in `ScheduleSlice`.
+    pub fn select_route(
+        &self,
+        local_cands: &[NicId],
+        remote_segment: SegmentId,
+        remote_cands: &[NicId],
+        length: u64,
+        now_ns: TimestampNs,
+    ) -> Option<PostPath> {
+        let healthy_locals: Vec<NicId> = local_cands
+            .iter()
+            .copied()
+            .filter(|&l| {
+                remote_cands
+                    .iter()
+                    .any(|&r| self.state.rails.is_available_at(l, r, now_ns))
+            })
+            .collect();
+
+        let pick_from = if !healthy_locals.is_empty() {
+            &healthy_locals[..]
+        } else {
+            local_cands
+        };
+
+        let local_nic = self.state.quota.choose_best(length, pick_from)?;
+        let remote_nic = self
+            .state
+            .rails
+            .direct_rails
+            .get(&local_nic)
+            .copied()
+            .filter(|r| {
+                remote_cands.contains(r) && self.state.rails.is_available_at(local_nic, *r, now_ns)
+            })
+            .or_else(|| {
+                remote_cands
+                    .iter()
+                    .copied()
+                    .find(|&r| self.state.rails.is_available_at(local_nic, r, now_ns))
+            })
+            .or_else(|| remote_cands.first().copied())?;
+
+        Some(PostPath {
+            local_nic,
+            remote_segment,
+            remote_nic,
+        })
+    }
+
+    /// Look up the active endpoint (and its status) for `path` without mutating state.
+    pub fn active_endpoint_for(&self, path: &PostPath) -> Option<(EndpointId, EndpointStatus)> {
+        let ep_id = self.state.sieve.peek(path)?;
+        let ep = self.state.endpoints.get(&ep_id)?;
+        Some((ep_id, ep.status))
+    }
+
+    /// Find the first QP index (starting at `start_qp`) on `ep_id` with available WR capacity.
+    pub fn find_ready_qp(&self, ep_id: EndpointId, start_qp: usize) -> Option<usize> {
+        let ep = self.state.endpoints.get(&ep_id)?;
+        if ep.status != EndpointStatus::Ready {
+            return None;
+        }
+        let num_qps = ep.qp_wr_depth.len();
+        let max_wr = self.state.config.max_qp_wr;
+        (0..num_qps)
+            .map(|i| (start_qp + i) % num_qps)
+            .find(|&q| ep.qp_wr_depth[q] < max_wr)
+    }
+
+    /// O(active): snapshot of currently queued slice IDs.
+    pub fn queued_slice_ids(&self) -> Vec<SliceId> {
+        self.state.queued_slices.iter().copied().collect()
+    }
+
+    /// O(active): inflight slice IDs that have exceeded `slice_timeout_ns` at `now_ns`.
+    pub fn timed_out_slice_ids(&self, now_ns: TimestampNs) -> Vec<SliceId> {
+        let timeout_ns = self.state.config.slice_timeout_ns;
+        self.state
+            .inflight_slices
+            .iter()
+            .copied()
+            .filter(|sid| {
+                self.state
+                    .slices
+                    .get(sid)
+                    .map(|s| now_ns.saturating_sub(s.enqueue_ts) >= timeout_ns)
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// O(waiting): waiting endpoints with `inflight_count == 0` and no in-flight handshake
+    /// ready for reclamation.
+    pub fn reclaimable_endpoint_ids(&self) -> Vec<EndpointId> {
+        self.state
+            .sieve
+            .waiting_ids()
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.state
+                    .endpoints
+                    .get(id)
+                    .map(|ep| ep.inflight_count == 0 && ep.status != EndpointStatus::Handshaking)
+                    .unwrap_or(false)
+            })
+            .collect()
     }
 
     /// Execute one atomic protocol transition and return emitted side-effect commands.
-    pub fn step(&mut self, action: EngineAction) -> Result<Vec<EngineEffect>> {
-        let mut effects = Vec::new();
+    pub fn step(&mut self, action: EngineAction) -> Result<StepOutcome> {
+        let mut out = StepOutcome::default();
+
         match action {
             EngineAction::Tick { now_ns } => {
                 if now_ns < self.state.now_ns {
-                    return Err(MagnumError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidState(format!(
                         "clock cannot move backward: {} < {}",
                         now_ns, self.state.now_ns
                     )));
@@ -70,6 +189,7 @@ impl ProtocolMachine {
                         notification_sent: false,
                     },
                 );
+                out.created_batch = Some(id);
             }
 
             EngineAction::FreeBatch { batch_id } => {
@@ -77,12 +197,14 @@ impl ProtocolMachine {
                     .state
                     .batches
                     .get(&batch_id)
-                    .ok_or(MagnumError::BatchNotFound(batch_id))?;
+                    .ok_or_else(|| MagnumError::NotFound(format!("batch {batch_id:?}")))?;
 
                 for &tid in &batch.task_ids {
                     if let Some(task) = self.state.tasks.get(&tid) {
                         if !task.status.is_terminal() {
-                            return Err(MagnumError::BatchBusy(batch_id));
+                            return Err(MagnumError::Busy(format!(
+                                "batch {batch_id:?} still has pending tasks"
+                            )));
                         }
                     }
                 }
@@ -91,6 +213,8 @@ impl ProtocolMachine {
                 for tid in batch.task_ids {
                     if let Some(task) = self.state.tasks.remove(&tid) {
                         for sid in task.slice_ids {
+                            self.state.queued_slices.remove(&sid);
+                            self.state.inflight_slices.remove(&sid);
                             self.state.slices.remove(&sid);
                         }
                     }
@@ -109,14 +233,14 @@ impl ProtocolMachine {
                         .state
                         .batches
                         .get(&batch_id)
-                        .ok_or(MagnumError::BatchNotFound(batch_id))?;
+                        .ok_or_else(|| MagnumError::NotFound(format!("batch {batch_id:?}")))?;
                     (b.task_ids.len(), b.max_size)
                 };
                 if current_len + requests.len() > max_size {
-                    return Err(MagnumError::BatchFull {
-                        capacity: max_size,
-                        requested: current_len + requests.len(),
-                    });
+                    return Err(MagnumError::InvalidArgument(format!(
+                        "batch capacity {max_size} exceeded by {}",
+                        current_len + requests.len()
+                    )));
                 }
 
                 let block_size = self.state.config.block_size.max(1);
@@ -128,7 +252,6 @@ impl ProtocolMachine {
 
                     let mut slice_ids = Vec::new();
                     if req.length == 0 {
-                        // Zero-length transfer completes immediately with 0 slices.
                         self.state.tasks.insert(
                             task_id,
                             TaskRecord {
@@ -167,6 +290,7 @@ impl ProtocolMachine {
                                     submit_ts: 0,
                                 },
                             );
+                            self.state.queued_slices.insert(slice_id);
                             slice_ids.push(slice_id);
                             offset += len;
                         }
@@ -196,16 +320,19 @@ impl ProtocolMachine {
                 if notification.is_some() {
                     batch.notification = notification;
                 }
-                self.maybe_emit_batch_notification(batch_id, &mut effects);
+                self.maybe_emit_batch_notification(batch_id, &mut out.effects);
             }
 
             EngineAction::CreateEndpoint { path } => {
                 let ep_id = EndpointId(self.state.next_endpoint_id);
                 self.state.next_endpoint_id += 1;
-                let record = EndpointRecord::new(ep_id, path, self.state.config.num_qps_per_endpoint);
+                let record =
+                    EndpointRecord::new(ep_id, path, self.state.config.num_qps_per_endpoint);
                 self.state.endpoints.insert(ep_id, record);
                 self.state.sieve.insert(path, ep_id);
-                effects.push(EngineEffect::InitiateHandshake { ep_id, path });
+                out.created_endpoint = Some(ep_id);
+                out.effects
+                    .push(EngineEffect::InitiateHandshake { ep_id, path });
             }
 
             EngineAction::EndpointConnected { ep_id } => {
@@ -213,9 +340,9 @@ impl ProtocolMachine {
                     .state
                     .endpoints
                     .get_mut(&ep_id)
-                    .ok_or(MagnumError::EndpointNotFound(ep_id))?;
+                    .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
                 if ep.status != EndpointStatus::Handshaking {
-                    return Err(MagnumError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidState(format!(
                         "EndpointConnected requires Handshaking, got {:?}",
                         ep.status
                     )));
@@ -230,9 +357,9 @@ impl ProtocolMachine {
                         .state
                         .endpoints
                         .get_mut(&ep_id)
-                        .ok_or(MagnumError::EndpointNotFound(ep_id))?;
+                        .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
                     if ep.status != EndpointStatus::Handshaking {
-                        return Err(MagnumError::InvalidTransition(format!(
+                        return Err(MagnumError::InvalidState(format!(
                             "EndpointConnectFailed requires Handshaking, got {:?}",
                             ep.status
                         )));
@@ -244,7 +371,7 @@ impl ProtocolMachine {
                 self.state
                     .rails
                     .mark_failed(path.local_nic, path.remote_nic, self.state.now_ns);
-                effects.push(EngineEffect::ResetEndpointQps { ep_id });
+                out.effects.push(EngineEffect::ResetEndpointQps { ep_id });
             }
 
             EngineAction::ScheduleSlice {
@@ -254,49 +381,69 @@ impl ProtocolMachine {
                 now_ns,
             } => {
                 self.advance_clock(now_ns);
-                let slice = self
-                    .state
-                    .slices
-                    .get(&slice_id)
-                    .ok_or(MagnumError::SliceNotFound(slice_id))?;
-                if slice.state != SliceState::Queued {
-                    return Err(MagnumError::InvalidTransition(format!(
-                        "ScheduleSlice requires Queued, got {:?}",
-                        slice.state
-                    )));
-                }
-                let ep = self
-                    .state
-                    .endpoints
-                    .get_mut(&ep_id)
-                    .ok_or(MagnumError::EndpointNotFound(ep_id))?;
-                if ep.status != EndpointStatus::Ready {
-                    return Err(MagnumError::InvalidTransition(format!(
-                        "ScheduleSlice requires Ready endpoint, got {:?}",
-                        ep.status
-                    )));
-                }
-                if qp_index >= ep.qp_wr_depth.len() {
-                    return Err(MagnumError::InvalidArgument(format!(
-                        "qp_index {qp_index} out of range {}",
-                        ep.qp_wr_depth.len()
-                    )));
-                }
-                if ep.qp_wr_depth[qp_index] >= self.state.config.max_qp_wr {
-                    return Err(MagnumError::QpFull { ep_id, qp_index });
+                let slice_len = {
+                    let slice = self
+                        .state
+                        .slices
+                        .get(&slice_id)
+                        .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
+                    if slice.state != SliceState::Queued {
+                        return Err(MagnumError::InvalidState(format!(
+                            "ScheduleSlice requires Queued, got {:?}",
+                            slice.state
+                        )));
+                    }
+                    slice.length
+                };
+
+                let (ep_path, qp_full) = {
+                    let ep = self
+                        .state
+                        .endpoints
+                        .get(&ep_id)
+                        .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
+                    if ep.status != EndpointStatus::Ready {
+                        return Err(MagnumError::InvalidState(format!(
+                            "ScheduleSlice requires Ready endpoint, got {:?}",
+                            ep.status
+                        )));
+                    }
+                    if qp_index >= ep.qp_wr_depth.len() {
+                        return Err(MagnumError::InvalidArgument(format!(
+                            "qp_index {qp_index} out of range {}",
+                            ep.qp_wr_depth.len()
+                        )));
+                    }
+                    (ep.path, ep.qp_wr_depth[qp_index] >= self.state.config.max_qp_wr)
+                };
+
+                // Backpressure is a normal outcome, not an error.
+                if qp_full {
+                    out.scheduled = false;
+                    return Ok(out);
                 }
 
-                // Mark visited in SIEVE cache if still active
-                let _ = self.state.sieve.get(&ep.path);
+                // Mark visited in SIEVE cache only if this exact endpoint is still active
+                if self.state.sieve.peek(&ep_path) == Some(ep_id) {
+                    let _ = self.state.sieve.get(&ep_path);
+                }
 
-                ep.qp_wr_depth[qp_index] += 1;
-                ep.inflight_count += 1;
+                let ep_mut = self.state.endpoints.get_mut(&ep_id).unwrap();
+                ep_mut.qp_wr_depth[qp_index] += 1;
+                ep_mut.inflight_count += 1;
+
+                // Debit DeviceQuota atomically with transitioning to Inflight
+                self.state.quota.debit(ep_path.local_nic, slice_len);
+
+                self.state.queued_slices.remove(&slice_id);
+                self.state.inflight_slices.insert(slice_id);
 
                 let slice_mut = self.state.slices.get_mut(&slice_id).unwrap();
                 slice_mut.state = SliceState::Inflight { ep_id, qp_index };
                 slice_mut.submit_ts = self.state.now_ns;
 
-                effects.push(EngineEffect::PostRdmaWr {
+                out.scheduled = true;
+                out.effects.push(EngineEffect::PostRdmaWr {
                     slice_id,
                     ep_id,
                     qp_index,
@@ -310,35 +457,38 @@ impl ProtocolMachine {
 
             EngineAction::CompleteSliceOk { slice_id, now_ns } => {
                 self.advance_clock(now_ns);
-                let Some(slice) = self.state.slices.get(&slice_id) else {
-                    return Err(MagnumError::SliceNotFound(slice_id));
-                };
+                let slice = self
+                    .state
+                    .slices
+                    .get(&slice_id)
+                    .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
                 let SliceState::Inflight { ep_id, qp_index } = slice.state else {
-                    // Idempotent ignore if already resolved (e.g., raced with software timeout)
-                    return Ok(effects);
+                    return Ok(out);
                 };
                 let task_id = slice.task_id;
                 let length = slice.length;
-                let latency_ns = self.state.now_ns.saturating_sub(slice.enqueue_ts);
+                let latency_sec = (self.state.now_ns.saturating_sub(slice.enqueue_ts) as f64) / 1e9;
 
                 let local_nic = {
                     let ep = self
                         .state
                         .endpoints
                         .get_mut(&ep_id)
-                        .ok_or(MagnumError::EndpointNotFound(ep_id))?;
+                        .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
                     ep.qp_wr_depth[qp_index] -= 1;
                     ep.inflight_count -= 1;
                     ep.path.local_nic
                 };
 
+                self.state.quota.credit(local_nic, length, Some(latency_sec));
+                self.state.inflight_slices.remove(&slice_id);
                 self.state.slices.get_mut(&slice_id).unwrap().state = SliceState::Completed;
-                self.resolve_slice_in_task(task_id, TransferStatus::Completed, length, &mut effects);
-                effects.push(EngineEffect::ReleaseQuota {
-                    local_nic,
+                self.resolve_slice_in_task(
+                    task_id,
+                    TransferStatus::Completed,
                     length,
-                    latency_ns: Some(latency_ns),
-                });
+                    &mut out.effects,
+                );
             }
 
             EngineAction::CompleteSliceErr {
@@ -347,12 +497,13 @@ impl ProtocolMachine {
                 now_ns,
             } => {
                 self.advance_clock(now_ns);
-                let Some(slice) = self.state.slices.get(&slice_id) else {
-                    return Err(MagnumError::SliceNotFound(slice_id));
-                };
+                let slice = self
+                    .state
+                    .slices
+                    .get(&slice_id)
+                    .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
                 let SliceState::Inflight { ep_id, qp_index } = slice.state else {
-                    // Idempotent ignore (e.g., flush completion arriving after software timeout)
-                    return Ok(effects);
+                    return Ok(out);
                 };
                 let task_id = slice.task_id;
                 let length = slice.length;
@@ -362,7 +513,7 @@ impl ProtocolMachine {
                         .state
                         .endpoints
                         .get_mut(&ep_id)
-                        .ok_or(MagnumError::EndpointNotFound(ep_id))?;
+                        .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
                     ep.qp_wr_depth[qp_index] -= 1;
                     ep.inflight_count -= 1;
                     let needs_reset = ep.status == EndpointStatus::Ready;
@@ -372,9 +523,12 @@ impl ProtocolMachine {
                     (ep.path, needs_reset)
                 };
 
+                self.state.quota.credit(path.local_nic, length, None);
+                self.state.inflight_slices.remove(&slice_id);
+
                 if should_reset_ep {
                     self.state.sieve.remove_by_id(ep_id);
-                    effects.push(EngineEffect::ResetEndpointQps { ep_id });
+                    out.effects.push(EngineEffect::ResetEndpointQps { ep_id });
                 }
 
                 if !is_flush {
@@ -382,12 +536,6 @@ impl ProtocolMachine {
                         .rails
                         .mark_failed(path.local_nic, path.remote_nic, self.state.now_ns);
                 }
-
-                effects.push(EngineEffect::ReleaseQuota {
-                    local_nic: path.local_nic,
-                    length,
-                    latency_ns: None,
-                });
 
                 let max_retry = self.state.config.max_retry_count;
                 let slice_mut = self.state.slices.get_mut(&slice_id).unwrap();
@@ -398,25 +546,28 @@ impl ProtocolMachine {
                         task_id,
                         TransferStatus::Failed,
                         0,
-                        &mut effects,
+                        &mut out.effects,
                     );
                 } else {
                     slice_mut.state = SliceState::Queued;
+                    self.state.queued_slices.insert(slice_id);
                 }
             }
 
             EngineAction::TimeoutSlice { slice_id, now_ns } => {
                 self.advance_clock(now_ns);
-                let Some(slice) = self.state.slices.get(&slice_id) else {
-                    return Err(MagnumError::SliceNotFound(slice_id));
-                };
+                let slice = self
+                    .state
+                    .slices
+                    .get(&slice_id)
+                    .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
                 let SliceState::Inflight { ep_id, qp_index } = slice.state else {
-                    return Ok(effects);
+                    return Ok(out);
                 };
                 if self.state.now_ns.saturating_sub(slice.enqueue_ts)
                     < self.state.config.slice_timeout_ns
                 {
-                    return Err(MagnumError::InvalidTransition(
+                    return Err(MagnumError::InvalidState(
                         "slice has not reached timeout threshold".into(),
                     ));
                 }
@@ -428,20 +579,22 @@ impl ProtocolMachine {
                         .state
                         .endpoints
                         .get_mut(&ep_id)
-                        .ok_or(MagnumError::EndpointNotFound(ep_id))?;
+                        .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
                     ep.qp_wr_depth[qp_index] -= 1;
                     ep.inflight_count -= 1;
-                    let needs_reset = ep.status != EndpointStatus::Reset
-                        && ep.status != EndpointStatus::Reclaimed;
+                    let needs_reset = ep.status != EndpointStatus::Reset;
                     if needs_reset {
                         ep.status = EndpointStatus::Reset;
                     }
                     (ep.path, needs_reset)
                 };
 
+                self.state.quota.credit(path.local_nic, length, None);
+                self.state.inflight_slices.remove(&slice_id);
+
                 if should_reset_ep {
                     self.state.sieve.remove_by_id(ep_id);
-                    effects.push(EngineEffect::ResetEndpointQps { ep_id });
+                    out.effects.push(EngineEffect::ResetEndpointQps { ep_id });
                 }
 
                 self.state
@@ -449,12 +602,12 @@ impl ProtocolMachine {
                     .mark_failed(path.local_nic, path.remote_nic, self.state.now_ns);
 
                 self.state.slices.get_mut(&slice_id).unwrap().state = SliceState::Timeout;
-                self.resolve_slice_in_task(task_id, TransferStatus::Timeout, 0, &mut effects);
-                effects.push(EngineEffect::ReleaseQuota {
-                    local_nic: path.local_nic,
-                    length,
-                    latency_ns: None,
-                });
+                self.resolve_slice_in_task(
+                    task_id,
+                    TransferStatus::Timeout,
+                    0,
+                    &mut out.effects,
+                );
             }
 
             EngineAction::CancelSlice { slice_id } => {
@@ -462,16 +615,22 @@ impl ProtocolMachine {
                     .state
                     .slices
                     .get_mut(&slice_id)
-                    .ok_or(MagnumError::SliceNotFound(slice_id))?;
+                    .ok_or_else(|| MagnumError::NotFound(format!("slice {slice_id:?}")))?;
                 if slice.state != SliceState::Queued {
-                    return Err(MagnumError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidState(format!(
                         "CancelSlice requires Queued, got {:?}",
                         slice.state
                     )));
                 }
                 let task_id = slice.task_id;
                 slice.state = SliceState::Canceled;
-                self.resolve_slice_in_task(task_id, TransferStatus::Canceled, 0, &mut effects);
+                self.state.queued_slices.remove(&slice_id);
+                self.resolve_slice_in_task(
+                    task_id,
+                    TransferStatus::Canceled,
+                    0,
+                    &mut out.effects,
+                );
             }
 
             EngineAction::ResetEndpoint { ep_id, now_ns } => {
@@ -480,12 +639,7 @@ impl ProtocolMachine {
                     .state
                     .endpoints
                     .get_mut(&ep_id)
-                    .ok_or(MagnumError::EndpointNotFound(ep_id))?;
-                if ep.status == EndpointStatus::Reclaimed {
-                    return Err(MagnumError::InvalidTransition(
-                        "cannot reset a reclaimed endpoint".into(),
-                    ));
-                }
+                    .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
                 let path = ep.path;
                 if ep.status != EndpointStatus::Reset {
                     ep.status = EndpointStatus::Reset;
@@ -493,7 +647,7 @@ impl ProtocolMachine {
                     self.state
                         .rails
                         .mark_failed(path.local_nic, path.remote_nic, self.state.now_ns);
-                    effects.push(EngineEffect::ResetEndpointQps { ep_id });
+                    out.effects.push(EngineEffect::ResetEndpointQps { ep_id });
                 }
             }
 
@@ -502,22 +656,28 @@ impl ProtocolMachine {
                     .state
                     .endpoints
                     .get(&ep_id)
-                    .ok_or(MagnumError::EndpointNotFound(ep_id))?;
+                    .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
                 if ep.inflight_count > 0 {
-                    return Err(MagnumError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidState(format!(
                         "cannot reclaim endpoint {:?} with {} inflight slices",
                         ep_id, ep.inflight_count
                     )));
                 }
+                if ep.status == EndpointStatus::Handshaking {
+                    return Err(MagnumError::InvalidState(format!(
+                        "cannot reclaim endpoint {:?} while handshake is in flight",
+                        ep_id
+                    )));
+                }
                 if !self.state.sieve.reclaim_one(ep_id) {
-                    return Err(MagnumError::InvalidTransition(format!(
+                    return Err(MagnumError::InvalidState(format!(
                         "endpoint {:?} is not in SIEVE waiting_list",
                         ep_id
                     )));
                 }
-                let ep_mut = self.state.endpoints.get_mut(&ep_id).unwrap();
-                ep_mut.status = EndpointStatus::Reclaimed;
-                effects.push(EngineEffect::DestroyEndpoint { ep_id });
+                // Garbage-collect reclaimed endpoint so `endpoints` does not grow without bound.
+                self.state.endpoints.remove(&ep_id);
+                out.effects.push(EngineEffect::DestroyEndpoint { ep_id });
             }
 
             EngineAction::RailRecover {
@@ -528,7 +688,7 @@ impl ProtocolMachine {
             }
         }
 
-        Ok(effects)
+        Ok(out)
     }
 
     fn advance_clock(&mut self, now_ns: TimestampNs) {
@@ -570,7 +730,11 @@ impl ProtocolMachine {
         self.maybe_emit_batch_notification(batch_id, effects);
     }
 
-    fn maybe_emit_batch_notification(&mut self, batch_id: BatchId, effects: &mut Vec<EngineEffect>) {
+    fn maybe_emit_batch_notification(
+        &mut self,
+        batch_id: BatchId,
+        effects: &mut Vec<EngineEffect>,
+    ) {
         let Some(batch) = self.state.batches.get(&batch_id) else {
             return;
         };
@@ -603,28 +767,26 @@ impl ProtocolMachine {
             .state
             .batches
             .get(&batch_id)
-            .ok_or(MagnumError::BatchNotFound(batch_id))?;
+            .ok_or_else(|| MagnumError::NotFound(format!("batch {batch_id:?}")))?;
         let &task_id = batch
             .task_ids
             .get(task_index)
-            .ok_or(MagnumError::InvalidArgument(format!(
-                "task index {task_index} out of bounds"
-            )))?;
+            .ok_or_else(|| MagnumError::InvalidArgument(format!("task index {task_index} OOB")))?;
         let task = self
             .state
             .tasks
             .get(&task_id)
-            .ok_or(MagnumError::TaskNotFound(task_id))?;
+            .ok_or_else(|| MagnumError::NotFound(format!("task {task_id:?}")))?;
         Ok(task.task_status())
     }
 
-    /// Query aggregated status across all tasks in a batch (matches TENT `overall_status`).
+    /// Query aggregated status across all tasks in a batch.
     pub fn overall_status(&self, batch_id: BatchId) -> Result<TaskStatus> {
         let batch = self
             .state
             .batches
             .get(&batch_id)
-            .ok_or(MagnumError::BatchNotFound(batch_id))?;
+            .ok_or_else(|| MagnumError::NotFound(format!("batch {batch_id:?}")))?;
         if batch.task_ids.is_empty() {
             return Ok(TaskStatus {
                 status: TransferStatus::Completed,
@@ -640,7 +802,7 @@ impl ProtocolMachine {
                 .state
                 .tasks
                 .get(&tid)
-                .ok_or(MagnumError::TaskNotFound(tid))?;
+                .ok_or_else(|| MagnumError::NotFound(format!("task {tid:?}")))?;
             total_bytes += task.transferred_bytes;
             match task.status {
                 TransferStatus::Completed => {}
@@ -667,45 +829,75 @@ impl ProtocolMachine {
     }
 
     /// Check all formal safety invariants mirrored in `quint/rdma_transfer_engine.qnt`.
-    pub fn check_invariants(&self) -> Result<()> {
+    pub fn check_invariants(&self) -> std::result::Result<(), InvariantViolation> {
         // 1. SIEVE invariants
         self.state.sieve.check_invariants()?;
 
-        // 2. Retry bound & collect inflight counts per (ep, qp)
+        // 2. Retry bound, slice index consistency, inflight counts, & quota bytes
         let mut actual_qp_depth: BTreeMap<(EndpointId, usize), usize> = BTreeMap::new();
         let mut actual_ep_inflight: BTreeMap<EndpointId, usize> = BTreeMap::new();
+        let mut actual_nic_bytes: BTreeMap<NicId, u64> = BTreeMap::new();
+        let mut expected_queued = 0usize;
+        let mut expected_inflight = 0usize;
 
         for slice in self.state.slices.values() {
             if slice.retry_count > self.state.config.max_retry_count {
-                return Err(MagnumError::InvariantViolation(format!(
+                return Err(InvariantViolation(format!(
                     "slice {:?} retry_count {} > max {}",
                     slice.id, slice.retry_count, self.state.config.max_retry_count
                 )));
             }
-            if let SliceState::Inflight { ep_id, qp_index } = slice.state {
-                *actual_qp_depth.entry((ep_id, qp_index)).or_insert(0) += 1;
-                *actual_ep_inflight.entry(ep_id).or_insert(0) += 1;
-
-                let ep = self.state.endpoints.get(&ep_id).ok_or_else(|| {
-                    MagnumError::InvariantViolation(format!(
-                        "inflight slice {:?} references missing endpoint {:?}",
-                        slice.id, ep_id
-                    ))
-                })?;
-                if ep.status == EndpointStatus::Reclaimed {
-                    return Err(MagnumError::InvariantViolation(format!(
-                        "inflight slice {:?} references reclaimed endpoint {:?}",
-                        slice.id, ep_id
-                    )));
+            match slice.state {
+                SliceState::Queued => {
+                    expected_queued += 1;
+                    if !self.state.queued_slices.contains(&slice.id) {
+                        return Err(InvariantViolation(format!(
+                            "queued slice {:?} missing from queued_slices index",
+                            slice.id
+                        )));
+                    }
                 }
+                SliceState::Inflight { ep_id, qp_index } => {
+                    expected_inflight += 1;
+                    if !self.state.inflight_slices.contains(&slice.id) {
+                        return Err(InvariantViolation(format!(
+                            "inflight slice {:?} missing from inflight_slices index",
+                            slice.id
+                        )));
+                    }
+                    *actual_qp_depth.entry((ep_id, qp_index)).or_insert(0) += 1;
+                    *actual_ep_inflight.entry(ep_id).or_insert(0) += 1;
+
+                    let ep = self.state.endpoints.get(&ep_id).ok_or_else(|| {
+                        InvariantViolation(format!(
+                            "inflight slice {:?} references missing/reclaimed endpoint {:?}",
+                            slice.id, ep_id
+                        ))
+                    })?;
+                    *actual_nic_bytes.entry(ep.path.local_nic).or_insert(0) += slice.length;
+                }
+                _ => {}
             }
         }
 
-        // 3. WR depth bounds & inflight endpoint integrity & no reclaim while inflight
+        if expected_queued != self.state.queued_slices.len() {
+            return Err(InvariantViolation(format!(
+                "queued_slices index len {} != actual {expected_queued}",
+                self.state.queued_slices.len()
+            )));
+        }
+        if expected_inflight != self.state.inflight_slices.len() {
+            return Err(InvariantViolation(format!(
+                "inflight_slices index len {} != actual {expected_inflight}",
+                self.state.inflight_slices.len()
+            )));
+        }
+
+        // 3. WR depth bounds & inflight endpoint integrity
         for ep in self.state.endpoints.values() {
             let expected_ep_inflight = actual_ep_inflight.get(&ep.id).copied().unwrap_or(0);
             if ep.inflight_count != expected_ep_inflight {
-                return Err(MagnumError::InvariantViolation(format!(
+                return Err(InvariantViolation(format!(
                     "endpoint {:?} inflight_count {} != actual {}",
                     ep.id, ep.inflight_count, expected_ep_inflight
                 )));
@@ -713,14 +905,14 @@ impl ProtocolMachine {
             let mut sum_qp = 0usize;
             for (q, &depth) in ep.qp_wr_depth.iter().enumerate() {
                 if depth > self.state.config.max_qp_wr {
-                    return Err(MagnumError::InvariantViolation(format!(
+                    return Err(InvariantViolation(format!(
                         "endpoint {:?} qp {q} wr_depth {depth} > max {}",
                         ep.id, self.state.config.max_qp_wr
                     )));
                 }
                 let expected_q = actual_qp_depth.get(&(ep.id, q)).copied().unwrap_or(0);
                 if depth != expected_q {
-                    return Err(MagnumError::InvariantViolation(format!(
+                    return Err(InvariantViolation(format!(
                         "endpoint {:?} qp {q} wr_depth {depth} != actual {expected_q}",
                         ep.id
                     )));
@@ -728,29 +920,42 @@ impl ProtocolMachine {
                 sum_qp += depth;
             }
             if sum_qp != ep.inflight_count {
-                return Err(MagnumError::InvariantViolation(format!(
+                return Err(InvariantViolation(format!(
                     "endpoint {:?} sum(qp_wr_depth) {sum_qp} != inflight_count {}",
-                    ep.id, ep.inflight_count
-                )));
-            }
-            if ep.status == EndpointStatus::Reclaimed && ep.inflight_count != 0 {
-                return Err(MagnumError::InvariantViolation(format!(
-                    "reclaimed endpoint {:?} still has {} inflight slices",
                     ep.id, ep.inflight_count
                 )));
             }
         }
 
-        // 4. Slice count conservation & task terminal consistency
+        // 4. DeviceQuota conservation: active_bytes[nic] == sum(inflight slice lengths on nic)
+        for (&nic, entry) in &self.state.quota.devices {
+            let expected = actual_nic_bytes.get(&nic).copied().unwrap_or(0);
+            if entry.active_bytes != expected {
+                return Err(InvariantViolation(format!(
+                    "quota conservation violated on {nic:?}: active_bytes={} != inflight_sum={expected}",
+                    entry.active_bytes
+                )));
+            }
+        }
+        for (&nic, &expected) in &actual_nic_bytes {
+            let actual = self.state.quota.active_bytes(nic);
+            if actual != expected {
+                return Err(InvariantViolation(format!(
+                    "quota conservation violated on {nic:?}: active_bytes={actual} != inflight_sum={expected}"
+                )));
+            }
+        }
+
+        // 5. Slice count conservation & task terminal consistency
         for task in self.state.tasks.values() {
             if task.success_slices + task.failed_slices != task.resolved_slices {
-                return Err(MagnumError::InvariantViolation(format!(
+                return Err(InvariantViolation(format!(
                     "task {:?}: success({}) + failed({}) != resolved({})",
                     task.id, task.success_slices, task.failed_slices, task.resolved_slices
                 )));
             }
             if task.resolved_slices > task.num_slices {
-                return Err(MagnumError::InvariantViolation(format!(
+                return Err(InvariantViolation(format!(
                     "task {:?}: resolved({}) > num_slices({})",
                     task.id, task.resolved_slices, task.num_slices
                 )));
@@ -759,7 +964,7 @@ impl ProtocolMachine {
             let mut actual_err = 0usize;
             for &sid in &task.slice_ids {
                 let s = self.state.slices.get(&sid).ok_or_else(|| {
-                    MagnumError::InvariantViolation(format!(
+                    InvariantViolation(format!(
                         "task {:?} references missing slice {:?}",
                         task.id, sid
                     ))
@@ -773,7 +978,7 @@ impl ProtocolMachine {
                 }
             }
             if actual_ok != task.success_slices || actual_err != task.failed_slices {
-                return Err(MagnumError::InvariantViolation(format!(
+                return Err(InvariantViolation(format!(
                     "task {:?}: slice states ({actual_ok} ok, {actual_err} err) != counters ({} ok, {} err)",
                     task.id, task.success_slices, task.failed_slices
                 )));
@@ -781,19 +986,19 @@ impl ProtocolMachine {
             if task.resolved_slices == task.num_slices {
                 if task.success_slices == task.num_slices {
                     if task.status != TransferStatus::Completed {
-                        return Err(MagnumError::InvariantViolation(format!(
+                        return Err(InvariantViolation(format!(
                             "task {:?} all slices succeeded but status is {:?}",
                             task.id, task.status
                         )));
                     }
                 } else if !task.status.is_terminal() || task.status == TransferStatus::Completed {
-                    return Err(MagnumError::InvariantViolation(format!(
+                    return Err(InvariantViolation(format!(
                         "task {:?} had failed slices but status is {:?}",
                         task.id, task.status
                     )));
                 }
             } else if task.status != TransferStatus::Pending {
-                return Err(MagnumError::InvariantViolation(format!(
+                return Err(InvariantViolation(format!(
                     "task {:?} still unresolved ({}/{}) but status is {:?}",
                     task.id, task.resolved_slices, task.num_slices, task.status
                 )));

@@ -2,11 +2,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, MagnumError};
 use crate::topology::Topology;
 use crate::types::NicId;
 
-/// Per-NIC adaptive latency & load estimator (mirrors Mooncake TENT's `DeviceQuota::DeviceInfo`).
+/// Per-NIC adaptive latency & load estimator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceQuotaEntry {
     pub nic_id: NicId,
@@ -19,11 +18,24 @@ pub struct DeviceQuotaEntry {
     pub beta1: f64,
 }
 
-/// Adaptive feedback NIC selector inspired by Mooncake TENT's `DeviceQuota`.
+impl DeviceQuotaEntry {
+    fn default_for(nic_id: NicId) -> Self {
+        Self {
+            nic_id,
+            bw_gbps: 100.0,
+            numa_node: 0,
+            active_bytes: 0,
+            beta0: 0.0,
+            beta1: 1.0,
+        }
+    }
+}
+
+/// Adaptive feedback NIC selector owned by [`crate::protocol::EngineState`].
 ///
-/// Predicts completion time on each candidate NIC as:
-/// `predicted_time = beta0 + ((active_bytes + length) / bytes_per_sec) * beta1`
-/// and chooses the NIC with minimum predicted completion time.
+/// Selection (`choose_best`) is strictly read-only; quota is debited only when a
+/// slice actually enters `SliceState::Inflight` (`debit`) and credited when it
+/// leaves `Inflight` (`credit`), preventing speculative quota leaks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceQuota {
     pub devices: BTreeMap<NicId, DeviceQuotaEntry>,
@@ -31,28 +43,47 @@ pub struct DeviceQuota {
     pub alpha: f64,
 }
 
+impl Default for DeviceQuota {
+    fn default() -> Self {
+        Self {
+            devices: BTreeMap::new(),
+            allow_cross_numa: true,
+            alpha: 0.05,
+        }
+    }
+}
+
 impl DeviceQuota {
     pub fn from_topology(topology: &Topology, allow_cross_numa: bool) -> Self {
-        let mut devices = BTreeMap::new();
+        let mut q = Self {
+            devices: BTreeMap::new(),
+            allow_cross_numa,
+            alpha: 0.05,
+        };
+        q.load_topology(topology);
+        q
+    }
+
+    pub fn load_topology(&mut self, topology: &Topology) {
         for nic_id in topology.rdma_nic_ids() {
             if let Some(entry) = topology.get_nic(nic_id) {
-                devices.insert(
+                let active_bytes = self
+                    .devices
+                    .get(&nic_id)
+                    .map(|d| d.active_bytes)
+                    .unwrap_or(0);
+                self.devices.insert(
                     nic_id,
                     DeviceQuotaEntry {
                         nic_id,
                         bw_gbps: entry.bw_gbps.max(1) as f64,
                         numa_node: entry.numa_node,
-                        active_bytes: 0,
+                        active_bytes,
                         beta0: 0.0,
                         beta1: 1.0,
                     },
                 );
             }
-        }
-        Self {
-            devices,
-            allow_cross_numa,
-            alpha: 0.05,
         }
     }
 
@@ -64,9 +95,9 @@ impl DeviceQuota {
         Some(d.beta0 + (queued / bytes_per_sec) * d.beta1)
     }
 
-    /// Allocate `length` bytes on the best candidate NIC from `candidates`.
-    pub fn allocate_from(&mut self, length: u64, candidates: &[NicId]) -> Result<NicId> {
-        let chosen = candidates
+    /// Pure read-only NIC selection: chooses the candidate NIC with lowest predicted time.
+    pub fn choose_best(&self, length: u64, candidates: &[NicId]) -> Option<NicId> {
+        candidates
             .iter()
             .copied()
             .filter_map(|nic| self.predict_time_sec(nic, length).map(|t| (nic, t)))
@@ -74,16 +105,21 @@ impl DeviceQuota {
                 a_t.total_cmp(b_t).then_with(|| a_id.0.cmp(&b_id.0))
             })
             .map(|(nic, _)| nic)
-            .ok_or_else(|| MagnumError::DeviceNotFound("no candidate NIC in DeviceQuota".into()))?;
-
-        if let Some(d) = self.devices.get_mut(&chosen) {
-            d.active_bytes = d.active_bytes.saturating_add(length);
-        }
-        Ok(chosen)
+            .or_else(|| candidates.first().copied())
     }
 
-    /// Release `length` bytes on `nic` and update smoothed latency estimate if `observed_sec` is given.
-    pub fn release(&mut self, nic: NicId, length: u64, observed_sec: Option<f64>) {
+    /// Debit `length` active bytes on `nic` when a slice transitions into `Inflight`.
+    pub fn debit(&mut self, nic: NicId, length: u64) {
+        let entry = self
+            .devices
+            .entry(nic)
+            .or_insert_with(|| DeviceQuotaEntry::default_for(nic));
+        entry.active_bytes = entry.active_bytes.saturating_add(length);
+    }
+
+    /// Credit `length` active bytes on `nic` when a slice leaves `Inflight`,
+    /// updating smoothed latency if `observed_sec` is provided.
+    pub fn credit(&mut self, nic: NicId, length: u64, observed_sec: Option<f64>) {
         if let Some(d) = self.devices.get_mut(&nic) {
             d.active_bytes = d.active_bytes.saturating_sub(length);
             if let Some(obs) = observed_sec {
@@ -112,10 +148,12 @@ mod tests {
         let mut q = DeviceQuota::from_topology(&topo, true);
         let cands = vec![NicId(0), NicId(1)];
 
-        let first = q.allocate_from(65536, &cands).unwrap();
-        let second = q.allocate_from(65536, &cands).unwrap();
+        let first = q.choose_best(65536, &cands).unwrap();
+        q.debit(first, 65536);
+        let second = q.choose_best(65536, &cands).unwrap();
+        q.debit(second, 65536);
         assert_ne!(first, second);
-        q.release(first, 65536, Some(0.0001));
+        q.credit(first, 65536, Some(0.0001));
         assert_eq!(q.active_bytes(first), 0);
         assert_eq!(q.active_bytes(second), 65536);
     }

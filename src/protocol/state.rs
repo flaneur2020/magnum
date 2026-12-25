@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::quota::DeviceQuota;
 use crate::rail::RailMonitor;
 use crate::sieve::SieveEndpointStore;
 use crate::types::{
@@ -41,16 +42,16 @@ impl Default for ProtocolConfig {
     }
 }
 
-/// Lifecycle state of an RDMA endpoint (mirrors TENT `EndPointStatus` + explicit `Reclaimed`).
+/// Lifecycle state of a live RDMA endpoint.
+/// Once reclaimed, the endpoint is garbage-collected from [`EngineState::endpoints`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EndpointStatus {
     Handshaking,
     Ready,
     Reset,
-    Reclaimed,
 }
 
-/// Protocol state of a single RDMA endpoint.
+/// Protocol state of a single live RDMA endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointRecord {
     pub id: EndpointId,
@@ -150,7 +151,7 @@ pub struct BatchRecord {
 
 /// Complete, deterministic, serializable protocol state of the transfer engine.
 /// Directly corresponds to the state variables of `quint/rdma_transfer_engine.qnt`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineState {
     pub config: ProtocolConfig,
     pub now_ns: TimestampNs,
@@ -161,9 +162,15 @@ pub struct EngineState {
     pub batches: BTreeMap<BatchId, BatchRecord>,
     pub tasks: BTreeMap<TaskId, TaskRecord>,
     pub slices: BTreeMap<SliceId, SliceRecord>,
+    /// O(active) index of all slices currently in [`SliceState::Queued`].
+    pub queued_slices: BTreeSet<SliceId>,
+    /// O(active) index of all slices currently in [`SliceState::Inflight`].
+    pub inflight_slices: BTreeSet<SliceId>,
+    /// Live (non-reclaimed) endpoints. Reclaimed endpoints are garbage-collected.
     pub endpoints: BTreeMap<EndpointId, EndpointRecord>,
     pub sieve: SieveEndpointStore,
     pub rails: RailMonitor,
+    pub quota: DeviceQuota,
 }
 
 impl EngineState {
@@ -185,9 +192,12 @@ impl EngineState {
             batches: BTreeMap::new(),
             tasks: BTreeMap::new(),
             slices: BTreeMap::new(),
+            queued_slices: BTreeSet::new(),
+            inflight_slices: BTreeSet::new(),
             endpoints: BTreeMap::new(),
             sieve,
             rails,
+            quota: DeviceQuota::default(),
         }
     }
 }

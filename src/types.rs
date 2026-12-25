@@ -78,35 +78,25 @@ pub struct TaskStatus {
 }
 
 /// Memory access permissions for registered buffers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Permission {
     LocalReadWrite,
     GlobalReadOnly,
+    #[default]
     GlobalReadWrite,
-}
-
-impl Default for Permission {
-    fn default() -> Self {
-        Permission::GlobalReadWrite
-    }
 }
 
 /// Memory location string (e.g., `"cpu:0"`, `"cuda:0"`, or `"*"`).
 pub type Location = String;
 
 /// Transport type enum mirroring TENT's `TransportType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TransportType {
+    #[default]
     Rdma,
     Shm,
     Tcp,
     Unspec,
-}
-
-impl Default for TransportType {
-    fn default() -> Self {
-        TransportType::Rdma
-    }
 }
 
 /// Options when allocating or registering local memory.

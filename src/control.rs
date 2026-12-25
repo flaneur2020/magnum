@@ -7,7 +7,7 @@ use std::thread;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, MagnumError};
+use crate::error::{MagnumError, Result};
 use crate::segment::{BootstrapDesc, SegmentDesc};
 use crate::types::Notification;
 
@@ -18,7 +18,7 @@ pub type BootstrapHandler = Arc<dyn Fn(BootstrapDesc) -> Result<BootstrapDesc> +
 pub type NotifyHandler = Arc<dyn Fn(Notification) -> Result<()> + Send + Sync>;
 
 /// Control-plane abstraction for segment metadata exchange, QP bootstrap
-/// handshakes, and out-of-band notifications (mirrors Mooncake TENT `ControlService`/`ControlClient`).
+/// handshakes, and out-of-band notifications.
 pub trait ControlPlane: Send + Sync {
     fn publish_segment(&self, desc: SegmentDesc) -> Result<()>;
     fn fetch_segment(&self, segment_name: &str) -> Result<SegmentDesc>;
@@ -57,7 +57,7 @@ impl ControlPlane for InMemoryControlPlane {
             .unwrap()
             .get(segment_name)
             .cloned()
-            .ok_or_else(|| MagnumError::SegmentNotFound(segment_name.to_string()))
+            .ok_or_else(|| MagnumError::NotFound(format!("segment {segment_name}")))
     }
 
     fn register_bootstrap_handler(&self, rpc_addr: &str, handler: BootstrapHandler) {
@@ -117,8 +117,7 @@ enum RpcResponse {
     Err(String),
 }
 
-/// Real TCP/JSON control-plane server for multi-process / multi-node segment
-/// discovery and QP bootstrap handshakes.
+/// Real TCP/JSON control-plane server.
 pub struct TcpControlServer {
     local_addr: String,
     running: Arc<AtomicBool>,
@@ -128,9 +127,9 @@ pub struct TcpControlServer {
 impl TcpControlServer {
     pub fn start(
         bind_addr: &str,
-        segment_provider: Arc<dyn Fn() -> SegmentDesc + Send + Sync>,
-        bootstrap_handler: BootstrapHandler,
-        notify_handler: NotifyHandler,
+        segment_provider: Arc<dyn Fn() -> Result<SegmentDesc> + Send + Sync>,
+        bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>>,
+        notify_handler: Arc<RwLock<Option<NotifyHandler>>>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
@@ -181,24 +180,39 @@ impl Drop for TcpControlServer {
 
 fn handle_tcp_client(
     mut stream: TcpStream,
-    segment_provider: &Arc<dyn Fn() -> SegmentDesc + Send + Sync>,
-    bootstrap_handler: &BootstrapHandler,
-    notify_handler: &NotifyHandler,
+    segment_provider: &Arc<dyn Fn() -> Result<SegmentDesc> + Send + Sync>,
+    bootstrap_handler: &Arc<RwLock<Option<BootstrapHandler>>>,
+    notify_handler: &Arc<RwLock<Option<NotifyHandler>>>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let req: RpcRequest = serde_json::from_str(&line)?;
     let resp = match req {
-        RpcRequest::GetSegmentDesc => RpcResponse::SegmentDesc(segment_provider()),
-        RpcRequest::BootstrapRdma(desc) => match bootstrap_handler(desc) {
-            Ok(reply) => RpcResponse::BootstrapRdma(reply),
+        RpcRequest::GetSegmentDesc => match segment_provider() {
+            Ok(desc) => RpcResponse::SegmentDesc(desc),
             Err(e) => RpcResponse::Err(e.to_string()),
         },
-        RpcRequest::Notify(notif) => match notify_handler(notif) {
-            Ok(()) => RpcResponse::Ok,
-            Err(e) => RpcResponse::Err(e.to_string()),
-        },
+        RpcRequest::BootstrapRdma(desc) => {
+            let h = bootstrap_handler.read().unwrap().clone();
+            match h {
+                Some(handler) => match handler(desc) {
+                    Ok(reply) => RpcResponse::BootstrapRdma(reply),
+                    Err(e) => RpcResponse::Err(e.to_string()),
+                },
+                None => RpcResponse::Err("bootstrap handler not registered".into()),
+            }
+        }
+        RpcRequest::Notify(notif) => {
+            let h = notify_handler.read().unwrap().clone();
+            match h {
+                Some(handler) => match handler(notif) {
+                    Ok(()) => RpcResponse::Ok,
+                    Err(e) => RpcResponse::Err(e.to_string()),
+                },
+                None => RpcResponse::Err("notify handler not registered".into()),
+            }
+        }
     };
     let payload = serde_json::to_string(&resp)? + "\n";
     stream.write_all(payload.as_bytes())?;
@@ -243,5 +257,97 @@ impl TcpControlClient {
             RpcResponse::Err(e) => Err(MagnumError::ControlPlane(e)),
             _ => Err(MagnumError::ControlPlane("unexpected rpc response".into())),
         }
+    }
+}
+
+/// Complete TCP-backed [`ControlPlane`] implementation combining a local
+/// [`TcpControlServer`], [`TcpControlClient`], and a peer address directory.
+pub struct TcpControlPlane {
+    _server: TcpControlServer,
+    local_addr: String,
+    local_segment: Arc<RwLock<Option<SegmentDesc>>>,
+    peer_addrs: RwLock<BTreeMap<String, String>>,
+    bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>>,
+    notify_handler: Arc<RwLock<Option<NotifyHandler>>>,
+}
+
+impl TcpControlPlane {
+    pub fn start(bind_addr: &str) -> Result<Arc<Self>> {
+        let local_segment: Arc<RwLock<Option<SegmentDesc>>> = Arc::new(RwLock::new(None));
+        let bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>> =
+            Arc::new(RwLock::new(None));
+        let notify_handler: Arc<RwLock<Option<NotifyHandler>>> = Arc::new(RwLock::new(None));
+
+        let seg_for_srv = Arc::clone(&local_segment);
+        let server = TcpControlServer::start(
+            bind_addr,
+            Arc::new(move || {
+                seg_for_srv
+                    .read()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| MagnumError::NotFound("local segment not published".into()))
+            }),
+            Arc::clone(&bootstrap_handler),
+            Arc::clone(&notify_handler),
+        )?;
+
+        let local_addr = server.addr().to_string();
+        Ok(Arc::new(Self {
+            _server: server,
+            local_addr,
+            local_segment,
+            peer_addrs: RwLock::new(BTreeMap::new()),
+            bootstrap_handler,
+            notify_handler,
+        }))
+    }
+
+    pub fn local_addr(&self) -> &str {
+        &self.local_addr
+    }
+
+    /// Register a peer's `(segment_name -> tcp_rpc_addr)` mapping for discovery.
+    pub fn register_peer_addr(&self, segment_name: impl Into<String>, rpc_addr: impl Into<String>) {
+        self.peer_addrs
+            .write()
+            .unwrap()
+            .insert(segment_name.into(), rpc_addr.into());
+    }
+}
+
+impl ControlPlane for TcpControlPlane {
+    fn publish_segment(&self, desc: SegmentDesc) -> Result<()> {
+        *self.local_segment.write().unwrap() = Some(desc);
+        Ok(())
+    }
+
+    fn fetch_segment(&self, segment_name: &str) -> Result<SegmentDesc> {
+        let peer_addr = self
+            .peer_addrs
+            .read()
+            .unwrap()
+            .get(segment_name)
+            .cloned()
+            .ok_or_else(|| {
+                MagnumError::NotFound(format!("peer rpc addr for segment {segment_name}"))
+            })?;
+        TcpControlClient::get_segment_desc(&peer_addr)
+    }
+
+    fn register_bootstrap_handler(&self, _rpc_addr: &str, handler: BootstrapHandler) {
+        *self.bootstrap_handler.write().unwrap() = Some(handler);
+    }
+
+    fn register_notify_handler(&self, _rpc_addr: &str, handler: NotifyHandler) {
+        *self.notify_handler.write().unwrap() = Some(handler);
+    }
+
+    fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
+        TcpControlClient::bootstrap_rdma(peer_rpc_addr, req)
+    }
+
+    fn send_notify(&self, peer_rpc_addr: &str, notif: Notification) -> Result<()> {
+        TcpControlClient::send_notify(peer_rpc_addr, notif)
     }
 }

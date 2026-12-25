@@ -1,4 +1,4 @@
-//! Dynamic `libibverbs.so.1` loader (inspired by Mooncake TENT's `ibv_loader.cpp`).
+//! Dynamic `libibverbs.so.1` loader.
 //!
 //! Loads `libibverbs.so.1` at runtime via `dlopen`/`dlsym` so `magnum` compiles
 //! without requiring `infiniband/verbs.h` development headers at build time.
@@ -6,7 +6,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 
-use crate::error::{Result, MagnumError};
+use crate::error::{MagnumError, Result};
 
 #[repr(C)]
 pub struct IbvDevice {
@@ -38,7 +38,6 @@ unsafe impl Send for IbvLoader {}
 unsafe impl Sync for IbvLoader {}
 
 impl IbvLoader {
-    /// Load `libibverbs.so.1` from the system library search path.
     pub fn load() -> Result<Self> {
         let lib_name = CString::new("libibverbs.so.1").unwrap();
         let handle = unsafe { libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -71,7 +70,6 @@ impl IbvLoader {
         }
     }
 
-    /// Enumerate available InfiniBand/RoCE device names on this host.
     pub fn list_device_names(&self) -> Result<Vec<String>> {
         let mut num_devices: c_int = 0;
         let list = unsafe { (self.ibv_get_device_list)(&mut num_devices) };
@@ -94,7 +92,6 @@ impl IbvLoader {
         Ok(names)
     }
 
-    /// Probe whether a named RDMA device can be opened and closed cleanly.
     pub fn probe_device(&self, name: &str) -> Result<bool> {
         let mut num_devices: c_int = 0;
         let list = unsafe { (self.ibv_get_device_list)(&mut num_devices) };

@@ -42,6 +42,8 @@ pub enum EngineAction {
     },
 
     /// Schedule a `Queued` slice onto a `Ready` endpoint and QP slot.
+    /// If the QP send queue is full, returns [`StepOutcome::scheduled == false`]
+    /// (backpressure) without error.
     ScheduleSlice {
         slice_id: SliceId,
         ep_id: EndpointId,
@@ -73,14 +75,14 @@ pub enum EngineAction {
     /// Explicitly cancel a `Queued` slice.
     CancelSlice { slice_id: SliceId },
 
-    /// Reset an endpoint (e.g., due to async link error or fatal WQE error),
-    /// removing it from active SIEVE map into `waiting_list`.
+    /// Reset an endpoint (e.g., due to async link error), moving it from active
+    /// SIEVE map into `waiting_list`.
     ResetEndpoint {
         ep_id: EndpointId,
         now_ns: TimestampNs,
     },
 
-    /// Reclaim a waiting endpoint once `inflight_count == 0`.
+    /// Reclaim and garbage-collect a waiting endpoint once `inflight_count == 0`.
     ReclaimEndpoint { ep_id: EndpointId },
 
     /// Explicitly mark a rail recovered.
@@ -88,6 +90,17 @@ pub enum EngineAction {
         local_nic: NicId,
         remote_nic: NicId,
     },
+}
+
+/// Structured return value from [`super::machine::ProtocolMachine::step`],
+/// avoiding any need for callers to peek at private ID counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepOutcome {
+    pub effects: Vec<EngineEffect>,
+    pub created_batch: Option<BatchId>,
+    pub created_endpoint: Option<EndpointId>,
+    /// For `ScheduleSlice`: `true` if posted, `false` on QP backpressure.
+    pub scheduled: bool,
 }
 
 /// Pure side-effect commands emitted by [`super::machine::ProtocolMachine::step`].
@@ -114,13 +127,6 @@ pub enum EngineEffect {
 
     /// Destroy QPs and free backend resources of a reclaimed endpoint.
     DestroyEndpoint { ep_id: EndpointId },
-
-    /// Release NIC quota bytes after a slice completes or fails.
-    ReleaseQuota {
-        local_nic: NicId,
-        length: u64,
-        latency_ns: Option<TimestampNs>,
-    },
 
     /// Fire a batch completion notification once all tasks in a batch succeed.
     SendNotification {

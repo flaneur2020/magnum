@@ -7,25 +7,13 @@ use crate::types::{NicId, TimestampNs};
 
 /// Per-(local_nic, remote_nic) rail health state with exponential backoff cooldown,
 /// mirroring Mooncake TENT's `RailMonitor::RailState`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RailState {
     pub error_count: u32,
     pub cooldown_ns: TimestampNs,
     pub last_error_ns: TimestampNs,
     pub paused: bool,
     pub resume_at_ns: TimestampNs,
-}
-
-impl Default for RailState {
-    fn default() -> Self {
-        Self {
-            error_count: 0,
-            cooldown_ns: 0,
-            last_error_ns: 0,
-            paused: false,
-            resume_at_ns: 0,
-        }
-    }
 }
 
 /// Deterministic circuit-breaker & rail-optimized routing monitor.
@@ -180,12 +168,10 @@ impl RailMonitor {
                 return Some(direct);
             }
         }
-        for &cand in candidates {
-            if self.is_available(local_nic, cand, now_ns) {
-                return Some(cand);
-            }
-        }
-        None
+        candidates
+            .iter()
+            .find(|&&cand| self.is_available(local_nic, cand, now_ns))
+            .copied()
     }
 }
 

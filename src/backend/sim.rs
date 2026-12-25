@@ -3,32 +3,34 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::backend::{RdmaBackend, RdmaWorkCompletion, RdmaWr, RegisteredMr, WcStatus};
-use crate::error::{Result, MagnumError};
+use crate::error::{MagnumError, Result};
+use crate::memory::{MemorySpace, SimMemorySpace};
 use crate::segment::DeviceDesc;
 use crate::topology::Topology;
 use crate::types::{EndpointId, MrHandle, NicId, Notification, OpCode, Permission};
 
 /// Shared simulated RDMA fabric connecting multiple in-process [`SimRdmaBackend`] nodes.
-///
-/// Performs real byte copies between registered node buffers for RDMA Read/Write
-/// and supports deterministic fault injection for testing retries, timeouts, and
-/// rail failover.
-#[derive(Default)]
 pub struct SimRdmaFabric {
     nodes: RwLock<BTreeMap<String, Arc<SimNodeState>>>,
     next_mr_key: AtomicU32,
     next_qp_num: AtomicU32,
-    next_addr_page: AtomicU64,
+    next_addr_page: Arc<AtomicU64>,
+}
+
+impl Default for SimRdmaFabric {
+    fn default() -> Self {
+        Self {
+            nodes: RwLock::new(BTreeMap::new()),
+            next_mr_key: AtomicU32::new(0x1000),
+            next_qp_num: AtomicU32::new(100),
+            next_addr_page: Arc::new(AtomicU64::new(1)),
+        }
+    }
 }
 
 impl SimRdmaFabric {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            nodes: RwLock::new(BTreeMap::new()),
-            next_mr_key: AtomicU32::new(0x1000),
-            next_qp_num: AtomicU32::new(100),
-            next_addr_page: AtomicU64::new(1),
-        })
+        Arc::new(Self::default())
     }
 
     pub fn attach_node(
@@ -48,9 +50,10 @@ impl SimRdmaFabric {
             })
             .collect();
 
+        let memory = SimMemorySpace::with_page_allocator(Arc::clone(&self.next_addr_page));
         let state = Arc::new(SimNodeState {
             devices,
-            buffers: RwLock::new(BTreeMap::new()),
+            memory,
             mrs: RwLock::new(BTreeMap::new()),
             endpoints: Mutex::new(BTreeMap::new()),
             cq: Mutex::new(VecDeque::new()),
@@ -71,12 +74,6 @@ impl SimRdmaFabric {
         })
     }
 
-    fn alloc_addr(&self, size: usize) -> u64 {
-        let pages = ((size as u64).max(1) + 4095) / 4096;
-        let base_page = self.next_addr_page.fetch_add(pages + 1, Ordering::SeqCst);
-        base_page * 0x10000
-    }
-
     fn alloc_key(&self) -> u32 {
         self.next_mr_key.fetch_add(1, Ordering::SeqCst)
     }
@@ -91,7 +88,7 @@ impl SimRdmaFabric {
             .unwrap()
             .get(segment_name)
             .cloned()
-            .ok_or_else(|| MagnumError::SegmentNotFound(segment_name.to_string()))
+            .ok_or_else(|| MagnumError::NotFound(format!("segment {segment_name}")))
     }
 }
 
@@ -103,6 +100,9 @@ pub struct SimFaultConfig {
     pub down_rails: BTreeSet<(NicId, String, NicId)>,
     /// If true, posted WQEs are held without completing (for testing software timeouts).
     pub stall_completions: bool,
+    /// If true (DST mode), posted WQEs are queued in `pending_wrs` so a discrete-event
+    /// simulator can reorder, delay, or fail them deterministically.
+    pub defer_completions: bool,
 }
 
 struct SimEndpoint {
@@ -113,9 +113,7 @@ struct SimEndpoint {
 
 struct SimNodeState {
     devices: Vec<DeviceDesc>,
-    /// `base_addr -> Vec<u8>`
-    buffers: RwLock<BTreeMap<u64, Vec<u8>>>,
-    /// `MrHandle -> RegisteredMr`
+    memory: Arc<SimMemorySpace>,
     mrs: RwLock<BTreeMap<MrHandle, RegisteredMr>>,
     endpoints: Mutex<BTreeMap<EndpointId, SimEndpoint>>,
     cq: Mutex<VecDeque<RdmaWorkCompletion>>,
@@ -125,38 +123,6 @@ struct SimNodeState {
 }
 
 impl SimNodeState {
-    fn find_buf_mut<'a>(
-        bufs: &'a mut BTreeMap<u64, Vec<u8>>,
-        addr: u64,
-        len: usize,
-    ) -> Result<&'a mut [u8]> {
-        for (&base, vec) in bufs.iter_mut() {
-            let end = base + vec.len() as u64;
-            if addr >= base && addr + len as u64 <= end {
-                let off = (addr - base) as usize;
-                return Ok(&mut vec[off..off + len]);
-            }
-        }
-        Err(MagnumError::BufferOutOfBounds {
-            addr,
-            length: len as u64,
-        })
-    }
-
-    fn find_buf<'a>(bufs: &'a BTreeMap<u64, Vec<u8>>, addr: u64, len: usize) -> Result<&'a [u8]> {
-        for (&base, vec) in bufs.iter() {
-            let end = base + vec.len() as u64;
-            if addr >= base && addr + len as u64 <= end {
-                let off = (addr - base) as usize;
-                return Ok(&vec[off..off + len]);
-            }
-        }
-        Err(MagnumError::BufferOutOfBounds {
-            addr,
-            length: len as u64,
-        })
-    }
-
     fn validate_lkey(&self, addr: u64, len: u64, nic: NicId, lkey: u32) -> bool {
         let mrs = self.mrs.read().unwrap();
         mrs.values().any(|mr| {
@@ -188,10 +154,129 @@ impl SimRdmaBackend {
         &self.segment_name
     }
 
+    /// Access the node's backing [`SimMemorySpace`] to pass to [`crate::TransferEngine`].
+    pub fn memory_space(&self) -> Arc<SimMemorySpace> {
+        Arc::clone(&self.state.memory)
+    }
+
     /// Configure fault injection on this simulated RDMA node.
     pub fn configure_faults<F: FnOnce(&mut SimFaultConfig)>(&self, f: F) {
         let mut guard = self.state.faults.lock().unwrap();
         f(&mut guard);
+    }
+
+    /// Number of deferred in-flight WQEs waiting to be delivered (DST mode).
+    pub fn pending_wr_count(&self) -> usize {
+        let eps = self.state.endpoints.lock().unwrap();
+        eps.values().map(|e| e.inflight_wrs.len()).sum()
+    }
+
+    /// Deliver one deferred WQE at flat index `flat_idx` (DST mode), optionally
+    /// injecting a completion error (`Some(WcStatus)`). Returns `true` if a WQE was delivered.
+    pub fn deliver_deferred_wr(
+        &self,
+        flat_idx: usize,
+        inject_err: Option<WcStatus>,
+    ) -> Result<bool> {
+        let wr_opt = {
+            let mut eps = self.state.endpoints.lock().unwrap();
+            let mut remaining = flat_idx;
+            let mut found = None;
+            for ep in eps.values_mut() {
+                if remaining < ep.inflight_wrs.len() {
+                    found = Some((ep.reset || !ep.connected, ep.inflight_wrs.remove(remaining)));
+                    break;
+                }
+                remaining -= ep.inflight_wrs.len();
+            }
+            found
+        };
+
+        let Some((is_reset, wr)) = wr_opt else {
+            return Ok(false);
+        };
+
+        if is_reset {
+            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
+                slice_id: wr.slice_id,
+                status: WcStatus::FlushErr,
+            });
+            return Ok(true);
+        }
+
+        if let Some(err_status) = inject_err {
+            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
+                slice_id: wr.slice_id,
+                status: err_status,
+            });
+            return Ok(true);
+        }
+
+        self.execute_wr_now(wr)?;
+        Ok(true)
+    }
+
+    fn execute_wr_now(&self, wr: RdmaWr) -> Result<()> {
+        {
+            let mut faults = self.state.faults.lock().unwrap();
+            if faults.fail_next_wqes > 0 {
+                faults.fail_next_wqes -= 1;
+                self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: WcStatus::RetryExceeded,
+                });
+                return Ok(());
+            }
+            if faults.down_rails.contains(&(
+                wr.local_nic,
+                wr.peer_segment_name.clone(),
+                wr.remote_nic,
+            )) {
+                self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: WcStatus::RetryExceeded,
+                });
+                return Ok(());
+            }
+        }
+
+        if !self
+            .state
+            .validate_lkey(wr.source_addr, wr.length, wr.local_nic, wr.lkey)
+        {
+            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
+                slice_id: wr.slice_id,
+                status: WcStatus::TransportErr("invalid lkey".into()),
+            });
+            return Ok(());
+        }
+
+        let peer = self.fabric.get_node(&wr.peer_segment_name)?;
+        if !peer.validate_rkey(wr.target_addr, wr.length, wr.remote_nic, wr.rkey) {
+            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
+                slice_id: wr.slice_id,
+                status: WcStatus::TransportErr("invalid rkey".into()),
+            });
+            return Ok(());
+        }
+
+        let len = wr.length as usize;
+        match wr.opcode {
+            OpCode::Write => {
+                let data = self.state.memory.copy_out(wr.source_addr, len)?;
+                peer.memory.copy_in(wr.target_addr, &data)?;
+            }
+            OpCode::Read => {
+                let data = peer.memory.copy_out(wr.target_addr, len)?;
+                self.state.memory.copy_in(wr.source_addr, &data)?;
+            }
+        }
+
+        self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
+            slice_id: wr.slice_id,
+            status: WcStatus::Success,
+        });
+        Ok(())
     }
 }
 
@@ -200,40 +285,11 @@ impl RdmaBackend for SimRdmaBackend {
         self.state.devices.clone()
     }
 
-    fn allocate_buffer(&self, size: usize) -> Result<u64> {
-        let addr = self.fabric.alloc_addr(size);
-        self.state.buffers.write().unwrap().insert(addr, vec![0u8; size]);
-        Ok(addr)
-    }
-
-    fn free_buffer(&self, addr: u64) -> Result<()> {
-        self.state
-            .buffers
-            .write()
-            .unwrap()
-            .remove(&addr)
-            .ok_or(MagnumError::BufferOutOfBounds { addr, length: 0 })?;
-        Ok(())
-    }
-
-    fn write_buffer(&self, addr: u64, offset: usize, data: &[u8]) -> Result<()> {
-        let mut bufs = self.state.buffers.write().unwrap();
-        let slice = SimNodeState::find_buf_mut(&mut bufs, addr + offset as u64, data.len())?;
-        slice.copy_from_slice(data);
-        Ok(())
-    }
-
-    fn read_buffer(&self, addr: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
-        let bufs = self.state.buffers.read().unwrap();
-        let slice = SimNodeState::find_buf(&bufs, addr + offset as u64, len)?;
-        Ok(slice.to_vec())
-    }
-
     fn register_memory(&self, addr: u64, length: u64, _perm: Permission) -> Result<RegisteredMr> {
-        // Verify backing buffer exists
-        {
-            let bufs = self.state.buffers.read().unwrap();
-            let _ = SimNodeState::find_buf(&bufs, addr, length as usize)?;
+        if !self.state.memory.contains(addr, length) {
+            return Err(MagnumError::NotFound(format!(
+                "buffer out of bounds: addr={addr:#x}, length={length}"
+            )));
         }
         let num_devs = self.state.devices.len().max(1);
         let lkeys: Vec<u32> = (0..num_devs).map(|_| self.fabric.alloc_key()).collect();
@@ -256,7 +312,7 @@ impl RdmaBackend for SimRdmaBackend {
             .write()
             .unwrap()
             .remove(&handle)
-            .ok_or_else(|| MagnumError::InvalidArgument(format!("unknown mr handle {handle:?}")))?;
+            .ok_or_else(|| MagnumError::NotFound(format!("mr handle {handle:?}")))?;
         Ok(())
     }
 
@@ -290,9 +346,9 @@ impl RdmaBackend for SimRdmaBackend {
         let mut eps = self.state.endpoints.lock().unwrap();
         let ep = eps
             .get_mut(&ep_id)
-            .ok_or(MagnumError::EndpointNotFound(ep_id))?;
+            .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
         if ep.reset {
-            return Err(MagnumError::InvalidTransition(
+            return Err(MagnumError::InvalidState(
                 "cannot connect a reset endpoint".into(),
             ));
         }
@@ -328,12 +384,11 @@ impl RdmaBackend for SimRdmaBackend {
     }
 
     fn post_rdma(&self, wr: RdmaWr) -> Result<()> {
-        // Check endpoint state
         {
             let mut eps = self.state.endpoints.lock().unwrap();
             let ep = eps
                 .get_mut(&wr.ep_id)
-                .ok_or(MagnumError::EndpointNotFound(wr.ep_id))?;
+                .ok_or_else(|| MagnumError::NotFound(format!("endpoint {:?}", wr.ep_id)))?;
             if ep.reset || !ep.connected {
                 self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
                     slice_id: wr.slice_id,
@@ -342,84 +397,13 @@ impl RdmaBackend for SimRdmaBackend {
                 return Ok(());
             }
             let faults = self.state.faults.lock().unwrap();
-            if faults.stall_completions {
+            if faults.stall_completions || faults.defer_completions {
                 ep.inflight_wrs.push(wr);
                 return Ok(());
             }
         }
 
-        // Check fault injection
-        {
-            let mut faults = self.state.faults.lock().unwrap();
-            if faults.fail_next_wqes > 0 {
-                faults.fail_next_wqes -= 1;
-                self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                    slice_id: wr.slice_id,
-                    status: WcStatus::RetryExceeded,
-                });
-                return Ok(());
-            }
-            if faults.down_rails.contains(&(
-                wr.local_nic,
-                wr.peer_segment_name.clone(),
-                wr.remote_nic,
-            )) {
-                self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                    slice_id: wr.slice_id,
-                    status: WcStatus::RetryExceeded,
-                });
-                return Ok(());
-            }
-        }
-
-        // Validate keys & execute real memory transfer
-        if !self
-            .state
-            .validate_lkey(wr.source_addr, wr.length, wr.local_nic, wr.lkey)
-        {
-            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                slice_id: wr.slice_id,
-                status: WcStatus::TransportErr("invalid lkey".into()),
-            });
-            return Ok(());
-        }
-
-        let peer = self.fabric.get_node(&wr.peer_segment_name)?;
-        if !peer.validate_rkey(wr.target_addr, wr.length, wr.remote_nic, wr.rkey) {
-            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                slice_id: wr.slice_id,
-                status: WcStatus::TransportErr("invalid rkey".into()),
-            });
-            return Ok(());
-        }
-
-        let len = wr.length as usize;
-        match wr.opcode {
-            OpCode::Write => {
-                let data = {
-                    let local_bufs = self.state.buffers.read().unwrap();
-                    SimNodeState::find_buf(&local_bufs, wr.source_addr, len)?.to_vec()
-                };
-                let mut peer_bufs = peer.buffers.write().unwrap();
-                let dst = SimNodeState::find_buf_mut(&mut peer_bufs, wr.target_addr, len)?;
-                dst.copy_from_slice(&data);
-            }
-            OpCode::Read => {
-                let data = {
-                    let peer_bufs = peer.buffers.read().unwrap();
-                    SimNodeState::find_buf(&peer_bufs, wr.target_addr, len)?.to_vec()
-                };
-                let mut local_bufs = self.state.buffers.write().unwrap();
-                let dst = SimNodeState::find_buf_mut(&mut local_bufs, wr.source_addr, len)?;
-                dst.copy_from_slice(&data);
-            }
-        }
-
-        self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-            slice_id: wr.slice_id,
-            status: WcStatus::Success,
-        });
-        Ok(())
+        self.execute_wr_now(wr)
     }
 
     fn poll_cq(&self, max_entries: usize) -> Result<Vec<RdmaWorkCompletion>> {

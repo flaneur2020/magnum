@@ -4,11 +4,11 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, MagnumError};
+use crate::error::{MagnumError, Result};
 use crate::topology::Topology;
 use crate::types::{Location, NicId, SegmentId, TransportType, LOCAL_SEGMENT_ID};
 
-/// Describes an RDMA device exposed by a segment (mirrors TENT `DeviceDesc`).
+/// Describes an RDMA device exposed by a segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceDesc {
     pub name: String,
@@ -16,7 +16,7 @@ pub struct DeviceDesc {
     pub gid: String,
 }
 
-/// Describes a registered memory buffer within a segment (mirrors TENT `BufferDesc`).
+/// Describes a registered memory buffer within a segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferDesc {
     pub addr: u64,
@@ -51,7 +51,7 @@ impl BufferDesc {
     }
 }
 
-/// Memory segment metadata (mirrors TENT `MemorySegmentDesc`).
+/// Memory segment metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemorySegmentDesc {
     pub topology: Topology,
@@ -60,7 +60,7 @@ pub struct MemorySegmentDesc {
     pub devices: Vec<DeviceDesc>,
 }
 
-/// Complete descriptor of a node's exported segment (mirrors TENT `SegmentDesc`).
+/// Complete descriptor of a node's exported segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentDesc {
     pub name: String,
@@ -103,7 +103,7 @@ impl SegmentDesc {
     }
 }
 
-/// QP bootstrap handshake descriptor exchanged over the control plane (mirrors TENT `BootstrapDesc`).
+/// QP bootstrap handshake descriptor exchanged over the control plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapDesc {
     pub local_segment_name: String,
@@ -156,7 +156,6 @@ impl SegmentManager {
         self.version.load(Ordering::SeqCst)
     }
 
-    /// Open (or return existing handle for) a remote segment and cache its descriptor.
     pub fn open_remote(&self, desc: SegmentDesc) -> SegmentId {
         let mut state = self.state.write().unwrap();
         if let Some(&existing) = state.name_to_id.get(&desc.name) {
@@ -181,7 +180,7 @@ impl SegmentManager {
         }
         let mut state = self.state.write().unwrap();
         let Some(name) = state.id_to_name.remove(&id) else {
-            return Err(MagnumError::SegmentIdNotFound(id));
+            return Err(MagnumError::NotFound(format!("segment {id:?}")));
         };
         state.name_to_id.remove(&name);
         state.cache.remove(&id);
@@ -198,7 +197,7 @@ impl SegmentManager {
             .cache
             .get(&id)
             .cloned()
-            .ok_or(MagnumError::SegmentIdNotFound(id))
+            .ok_or_else(|| MagnumError::NotFound(format!("segment {id:?}")))
     }
 
     pub fn get_by_name(&self, name: &str) -> Option<(SegmentId, Arc<SegmentDesc>)> {
@@ -221,7 +220,7 @@ impl SegmentManager {
     pub fn refresh_remote(&self, id: SegmentId, desc: SegmentDesc) -> Result<()> {
         let mut state = self.state.write().unwrap();
         if !state.id_to_name.contains_key(&id) {
-            return Err(MagnumError::SegmentIdNotFound(id));
+            return Err(MagnumError::NotFound(format!("segment {id:?}")));
         }
         state.cache.insert(id, Arc::new(desc));
         self.version.fetch_add(1, Ordering::SeqCst);

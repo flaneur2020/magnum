@@ -50,24 +50,13 @@ pub struct RdmaWr {
     pub length: u64,
 }
 
-/// Pluggable RDMA verbs backend trait.
+/// Pure RDMA verbs backend trait (MR registration, QP lifecycle, WRs/CQs, notifications).
 ///
-/// Implemented by [`sim::SimRdmaBackend`] (in-memory simulated RDMA with fault
-/// injection) and optionally [`ibv::IbvRdmaBackend`] (dynamic `libibverbs.so.1`).
+/// Host/simulated memory allocation and byte access are intentionally separated
+/// into [`crate::memory::MemorySpace`] so backend-specific memory representations
+/// do not leak into the verbs interface.
 pub trait RdmaBackend: Send + Sync {
     fn devices(&self) -> Vec<DeviceDesc>;
-
-    /// Allocate a managed local memory buffer (returns its virtual/logical base address).
-    fn allocate_buffer(&self, size: usize) -> Result<u64>;
-
-    /// Free a previously allocated managed local memory buffer.
-    fn free_buffer(&self, addr: u64) -> Result<()>;
-
-    /// Write bytes into a managed local buffer (safe helper).
-    fn write_buffer(&self, addr: u64, offset: usize, data: &[u8]) -> Result<()>;
-
-    /// Read bytes from a managed local buffer (safe helper).
-    fn read_buffer(&self, addr: u64, offset: usize, len: usize) -> Result<Vec<u8>>;
 
     /// Register a memory region across all local RDMA devices.
     fn register_memory(&self, addr: u64, length: u64, perm: Permission) -> Result<RegisteredMr>;
