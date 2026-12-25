@@ -29,18 +29,21 @@ jobs:
           quint typecheck quint/rdma_transfer_engine.qnt
           quint typecheck quint/memory_registry.qnt
           quint typecheck quint/resource_lifecycle.qnt
+          quint typecheck quint/qp_lifecycle.qnt
 
       - name: Run Quint scenario tests
         run: |
           quint test quint/rdma_transfer_engine.qnt
           quint test quint/memory_registry.qnt
           quint test quint/resource_lifecycle.qnt
+          quint test quint/qp_lifecycle.qnt
 
       - name: Check safety invariants
         run: |
           quint run quint/rdma_transfer_engine.qnt --invariant=all_invariants --max-samples=2000 --max-steps=40
           quint run quint/memory_registry.qnt --invariant=all_invariants --max-samples=2000 --max-steps=35
           quint run quint/resource_lifecycle.qnt --invariant=all_invariants --max-samples=2000 --max-steps=35
+          quint run quint/qp_lifecycle.qnt --invariant=all_invariants --max-samples=2000 --max-steps=40
 
       - name: Verify MBT coverage observations are reachable
         run: |
@@ -132,10 +135,11 @@ jobs:
       - name: Install Quint
         run: npm install -g @informalsystems/quint
 
-      - name: Symbolically verify memory_registry & resource_lifecycle invariants with Apalache
+      - name: Symbolically verify memory_registry, resource_lifecycle, & qp_lifecycle invariants with Apalache
         run: |
           quint verify quint/memory_registry.qnt --invariant=all_invariants --max-steps=8
           quint verify quint/resource_lifecycle.qnt --invariant=all_invariants --max-steps=8
+          quint verify quint/qp_lifecycle.qnt --invariant=all_invariants --max-steps=8
 
   mutants:
     name: Mutation Testing (manual trigger)
