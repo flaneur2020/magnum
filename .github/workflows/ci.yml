@@ -23,18 +23,24 @@ jobs:
       - name: Install Quint
         run: npm install -g @informalsystems/quint
 
-      - name: Typecheck specification
-        run: quint typecheck quint/rdma_transfer_engine.qnt
+      - name: Typecheck specifications
+        run: |
+          quint typecheck quint/rdma_transfer_engine.qnt
+          quint typecheck quint/memory_registry.qnt
 
       - name: Run Quint scenario tests
-        run: quint test quint/rdma_transfer_engine.qnt
+        run: |
+          quint test quint/rdma_transfer_engine.qnt
+          quint test quint/memory_registry.qnt
 
       - name: Check safety invariants
-        run: quint run quint/rdma_transfer_engine.qnt --invariant=all_invariants --max-samples=2000 --max-steps=40
+        run: |
+          quint run quint/rdma_transfer_engine.qnt --invariant=all_invariants --max-samples=2000 --max-steps=40
+          quint run quint/memory_registry.qnt --invariant=all_invariants --max-samples=2000 --max-steps=35
 
       - name: Verify MBT coverage observations are reachable
         run: |
-          for obs in obs_sieve_evict_while_inflight obs_partial_fail_then_ok obs_rail_paused obs_timeout_occurred; do
+          for obs in obs_sieve_evict_while_inflight obs_partial_fail_then_ok obs_rail_paused obs_timeout_occurred obs_evict_while_handshaking obs_multi_peer_rail_isolation; do
             quint run quint/rdma_transfer_engine.qnt --invariant=all_invariants --observation="$obs" --max-samples=5000 --max-steps=45
           done
 

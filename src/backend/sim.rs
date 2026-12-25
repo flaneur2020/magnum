@@ -72,6 +72,7 @@ impl SimRdmaFabric {
             shard_cqs: RwLock::new(BTreeMap::new()),
             faults: Mutex::new(SimFaultConfig::default()),
             next_mr_handle: AtomicU64::new(1),
+            sharded_cq: AtomicBool::new(true),
             gdr_supported: AtomicBool::new(true),
             dmabuf_supported: AtomicBool::new(true),
             dmabuf_registrations: AtomicU64::new(0),
@@ -115,6 +116,12 @@ impl SimRdmaFabric {
 pub struct SimFaultConfig {
     /// Fail the next N posted WQEs with `WcStatus::RetryExceeded`.
     pub fail_next_wqes: usize,
+    /// Fail the next N `register_memory` calls with a transport error.
+    pub fail_next_reg_mr: usize,
+    /// Fail the next N `unregister_memory` calls with a transport error.
+    pub fail_next_dereg_mr: usize,
+    /// Fail the next N `post_rdma` calls immediately with a transport error.
+    pub fail_next_post_rdma: usize,
     /// Simulated down rails `(local_nic, peer_segment_name, remote_nic)`.
     pub down_rails: BTreeSet<(NicId, String, NicId)>,
     /// If true, posted WQEs are held without completing (for testing software timeouts).
@@ -138,6 +145,7 @@ struct SimNodeState {
     shard_cqs: RwLock<BTreeMap<usize, Arc<Mutex<VecDeque<RdmaWorkCompletion>>>>>,
     faults: Mutex<SimFaultConfig>,
     next_mr_handle: AtomicU64,
+    sharded_cq: AtomicBool,
     gdr_supported: AtomicBool,
     dmabuf_supported: AtomicBool,
     dmabuf_registrations: AtomicU64,
@@ -213,6 +221,32 @@ impl SimRdmaBackend {
         self.state
             .dmabuf_supported
             .store(dmabuf_supported, Ordering::SeqCst);
+    }
+
+    /// Enable or disable native per-shard CQs (`false` exercises `ShardedCqAdapter`).
+    pub fn set_sharded_cq(&self, enabled: bool) {
+        self.state.sharded_cq.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Snapshot `(addr, length)` of every currently registered HCA MR (for DMA UAF oracles).
+    pub fn live_mr_entries(&self) -> Vec<(u64, u64)> {
+        self.state
+            .mrs
+            .read()
+            .unwrap()
+            .values()
+            .map(|mr| (mr.addr, mr.length))
+            .collect()
+    }
+
+    /// Number of currently registered HCA memory regions.
+    pub fn live_mr_count(&self) -> usize {
+        self.state.mrs.read().unwrap().len()
+    }
+
+    /// Number of currently live QP endpoint entries in this backend.
+    pub fn live_endpoint_count(&self) -> usize {
+        self.state.endpoints.lock().unwrap().len()
     }
 
     /// Snapshot GDR vs host registration and byte counters for verification.
@@ -391,13 +425,22 @@ impl RdmaBackend for SimRdmaBackend {
 
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
-            sharded_cq: true,
+            sharded_cq: self.state.sharded_cq.load(Ordering::SeqCst),
             gdr: self.state.gdr_supported.load(Ordering::SeqCst),
             dmabuf: self.state.dmabuf_supported.load(Ordering::SeqCst),
         }
     }
 
     fn register_memory(&self, spec: &MemoryRegSpec) -> Result<RegisteredMr> {
+        {
+            let mut faults = self.state.faults.lock().unwrap();
+            if faults.fail_next_reg_mr > 0 {
+                faults.fail_next_reg_mr -= 1;
+                return Err(MagnumError::Transport(
+                    "injected HCA register_memory failure".into(),
+                ));
+            }
+        }
         if !self.state.memory.contains(spec.addr, spec.length) {
             return Err(MagnumError::NotFound(format!(
                 "buffer out of bounds: addr={:#x}, length={}",
@@ -448,6 +491,15 @@ impl RdmaBackend for SimRdmaBackend {
     }
 
     fn unregister_memory(&self, handle: MrHandle) -> Result<()> {
+        {
+            let mut faults = self.state.faults.lock().unwrap();
+            if faults.fail_next_dereg_mr > 0 {
+                faults.fail_next_dereg_mr -= 1;
+                return Err(MagnumError::Transport(
+                    "injected HCA unregister_memory failure".into(),
+                ));
+            }
+        }
         self.state
             .mrs
             .write()
@@ -527,6 +579,15 @@ impl RdmaBackend for SimRdmaBackend {
     }
 
     fn post_rdma(&self, wr: RdmaWr) -> Result<()> {
+        {
+            let mut faults = self.state.faults.lock().unwrap();
+            if faults.fail_next_post_rdma > 0 {
+                faults.fail_next_post_rdma -= 1;
+                return Err(MagnumError::Transport(
+                    "injected HCA post_rdma failure".into(),
+                ));
+            }
+        }
         {
             let mut eps = self.state.endpoints.lock().unwrap();
             let ep = eps

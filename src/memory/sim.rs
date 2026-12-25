@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::error::{MagnumError, Result};
@@ -25,6 +25,7 @@ pub struct SimMemorySpace {
     next_page: Arc<AtomicU64>,
     dmabuf_enabled: AtomicBool,
     next_sim_fd: AtomicI32,
+    fail_next_copies: AtomicUsize,
 }
 
 impl Default for SimMemorySpace {
@@ -34,6 +35,7 @@ impl Default for SimMemorySpace {
             next_page: Arc::new(AtomicU64::new(1)),
             dmabuf_enabled: AtomicBool::new(true),
             next_sim_fd: AtomicI32::new(1000),
+            fail_next_copies: AtomicUsize::new(0),
         }
     }
 }
@@ -45,6 +47,7 @@ impl SimMemorySpace {
             next_page,
             dmabuf_enabled: AtomicBool::new(true),
             next_sim_fd: AtomicI32::new(1000),
+            fail_next_copies: AtomicUsize::new(0),
         })
     }
 
@@ -55,6 +58,16 @@ impl SimMemorySpace {
     /// Enable or disable simulated DMA-BUF export for device buffers (default: enabled).
     pub fn set_dmabuf_enabled(&self, enabled: bool) {
         self.dmabuf_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Inject failures into the next `count` `copy_between` calls (D2H/H2D staging fault testing).
+    pub fn set_fail_next_copies(&self, count: usize) {
+        self.fail_next_copies.store(count, Ordering::SeqCst);
+    }
+
+    /// Number of currently allocated live buffers (host + simulated GPU + staging).
+    pub fn live_buffer_count(&self) -> usize {
+        self.buffers.read().unwrap().len()
     }
 
     /// Read a byte range directly in O(log N) (used by [`crate::backend::sim::SimRdmaFabric`]).
@@ -136,6 +149,22 @@ impl MemorySpace for SimMemorySpace {
 
     /// Zero-heap-allocation stack-chunked copy between two local buffers in O(log N).
     fn copy_between(&self, src_addr: u64, dst_addr: u64, len: usize) -> Result<()> {
+        let mut cur = self.fail_next_copies.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.fail_next_copies.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Err(MagnumError::Transport(
+                        "injected memory copy_between failure".into(),
+                    ));
+                }
+                Err(next) => cur = next,
+            }
+        }
         const CHUNK: usize = 64 * 1024;
         let mut scratch = [0u8; CHUNK];
         let mut offset = 0usize;

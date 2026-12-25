@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::control::{BootstrapHandler, ControlPlane, NotifyHandler};
@@ -24,6 +25,8 @@ impl InMemoryControlFabric {
         Arc::new(InMemoryControlNode {
             local_addr: local_addr.into(),
             fabric: Arc::clone(self),
+            fail_next_publish: AtomicUsize::new(0),
+            fail_next_bootstrap: AtomicUsize::new(0),
         })
     }
 }
@@ -32,6 +35,31 @@ impl InMemoryControlFabric {
 pub struct InMemoryControlNode {
     local_addr: String,
     fabric: Arc<InMemoryControlFabric>,
+    fail_next_publish: AtomicUsize,
+    fail_next_bootstrap: AtomicUsize,
+}
+
+impl InMemoryControlNode {
+    /// Inject failures into the next `count` `publish_segment` calls.
+    pub fn set_fail_next_publish(&self, count: usize) {
+        self.fail_next_publish.store(count, Ordering::SeqCst);
+    }
+
+    /// Inject failures into the next `count` `bootstrap_rdma` calls.
+    pub fn set_fail_next_bootstrap(&self, count: usize) {
+        self.fail_next_bootstrap.store(count, Ordering::SeqCst);
+    }
+}
+
+fn consume_fault(counter: &AtomicUsize) -> bool {
+    let mut cur = counter.load(Ordering::SeqCst);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
 }
 
 impl ControlPlane for InMemoryControlNode {
@@ -40,6 +68,11 @@ impl ControlPlane for InMemoryControlNode {
     }
 
     fn publish_segment(&self, desc: SegmentDesc) -> Result<()> {
+        if consume_fault(&self.fail_next_publish) {
+            return Err(MagnumError::ControlPlane(
+                "injected publish_segment failure".into(),
+            ));
+        }
         self.fabric
             .segments
             .write()
@@ -75,6 +108,11 @@ impl ControlPlane for InMemoryControlNode {
     }
 
     fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
+        if consume_fault(&self.fail_next_bootstrap) {
+            return Err(MagnumError::ControlPlane(
+                "injected bootstrap_rdma failure".into(),
+            ));
+        }
         let handler = self
             .fabric
             .bootstrap_handlers

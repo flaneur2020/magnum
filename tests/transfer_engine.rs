@@ -1260,6 +1260,103 @@ fn grpc_control_plane_works_inside_active_tokio_runtime_without_panic() {
     });
 }
 
+#[test]
+fn concurrent_unregister_serialized_and_free_prevents_dma_uaf() {
+    use magnum::memory::MemorySpace;
+    use std::sync::{Arc, Barrier};
+
+    let fabric = SimRdmaFabric::new();
+    let cp_fabric = InMemoryControlFabric::new();
+    let topo = Topology::synthetic_gpu(2, 1, 2, 100);
+    let backend = fabric.attach_node("mem-safety-node", &topo);
+    backend.set_gdr_capabilities(false, false); // exercise host-staged GPU cleanup too
+    let memory = backend.memory_space();
+    let control = cp_fabric.attach_node("sim://mem-safety-node:9000");
+
+    let engine = TransferEngine::builder(
+        "mem-safety-node",
+        topo,
+        memory.clone(),
+        backend.clone(),
+        control.clone(),
+    )
+    .build()
+    .unwrap();
+
+    // 1. Concurrent `unregister_local_memory` race on the same address:
+    //    exactly one thread succeeds; all others receive `Busy` or `NotFound`.
+    for _ in 0..10 {
+        let addr = engine
+            .allocate_local_memory(
+                4096,
+                MemoryOptions {
+                    location: "cuda:0".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let eng = Arc::clone(&engine);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                eng.unregister_local_memory(addr)
+            }));
+        }
+        let mut ok_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(()) => ok_count += 1,
+                Err(magnum::MagnumError::Busy(_)) | Err(magnum::MagnumError::NotFound(_)) => {}
+                Err(other) => panic!("unexpected unregister error: {other:?}"),
+            }
+        }
+        assert_eq!(ok_count, 1, "exactly one concurrent unregister must succeed");
+        assert_eq!(backend.live_mr_count(), 0);
+        // Free the now-unregistered backing GPU buffer
+        engine.free_local_memory(addr).unwrap();
+        assert_eq!(memory.live_buffer_count(), 0);
+    }
+
+    // 2. HCA deregister failure must NOT free backing memory (DMA UAF prevention);
+    //    subsequent retry must succeed and reclaim both MR and backing/staging buffers.
+    let gpu_addr = engine
+        .allocate_local_memory(
+            4096,
+            MemoryOptions {
+                location: "cuda:0".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    backend.configure_faults(|f| f.fail_next_dereg_mr = 1);
+    let err = engine.free_local_memory(gpu_addr).unwrap_err();
+    assert!(matches!(err, magnum::MagnumError::Transport(_)));
+    assert_eq!(backend.live_mr_count(), 1);
+    for (mr_addr, mr_len) in backend.live_mr_entries() {
+        assert!(
+            memory.contains(mr_addr, mr_len),
+            "DMA UAF: live MR backing memory was freed!"
+        );
+    }
+    engine.free_local_memory(gpu_addr).unwrap();
+    assert_eq!(backend.live_mr_count(), 0);
+    assert_eq!(memory.live_buffer_count(), 0);
+
+    // 3. Control-plane publish failure AFTER HCA deregistration must still free
+    //    backing memory (zero buffer leak) while propagating the publish error.
+    let host_addr = engine
+        .allocate_local_memory(4096, MemoryOptions::default())
+        .unwrap();
+    control.set_fail_next_publish(1);
+    let pub_err = engine.free_local_memory(host_addr).unwrap_err();
+    assert!(matches!(pub_err, magnum::MagnumError::ControlPlane(_)));
+    assert_eq!(backend.live_mr_count(), 0);
+    assert_eq!(memory.live_buffer_count(), 0);
+}
+
 #[cfg(feature = "ibverbs")]
 #[test]
 fn ibv_dynamic_loader_smoke() {

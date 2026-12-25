@@ -17,6 +17,7 @@ use magnum::protocol::itf::{itf_as_i64, itf_as_map, itf_as_set, itf_as_u64, itf_
 use magnum::protocol::{
     EndpointStatus, EngineAction, ProtocolConfig, ProtocolMachine, SliceState,
 };
+use magnum::topology::Topology;
 use magnum::types::{
     BatchId, EndpointId, NicId, OpCode, PostPath, SegmentId, SliceId, TaskId, TransferRequest,
     TransferStatus,
@@ -190,9 +191,10 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
         );
     }
 
-    // 7. RailMonitor circuit-breaker state per (local_nic, remote_nic)
+    // 7. RailMonitor circuit-breaker state per (remote_seg, local_nic, remote_nic)
     for pair in itf_as_map(&qstate["rails"]).unwrap() {
         let path_obj = &pair[0];
+        let seg_id = SegmentId(itf_as_u64(&path_obj["remote_seg"]).unwrap());
         let l_nic = NicId(itf_as_usize(&path_obj["local_nic"]).unwrap());
         let r_nic = NicId(itf_as_usize(&path_obj["remote_nic"]).unwrap());
         let qr = &pair[1];
@@ -202,18 +204,18 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
         let q_resume = itf_as_u64(&qr["resume_at_ns"]).unwrap();
 
         let rr = st
-            .rails_for(SegmentId(1))
+            .rails_for(seg_id)
             .and_then(|rm| rm.rail_states.get(&(l_nic, r_nic)));
         match rr {
             Some(r) => {
-                assert_eq!(r.error_count, q_err, "step {step_idx}: rail ({l_nic:?},{r_nic:?}) error_count");
-                assert_eq!(r.cooldown_ns, q_cd, "step {step_idx}: rail ({l_nic:?},{r_nic:?}) cooldown_ns");
-                assert_eq!(r.paused, q_paused, "step {step_idx}: rail ({l_nic:?},{r_nic:?}) paused");
-                assert_eq!(r.resume_at_ns, q_resume, "step {step_idx}: rail ({l_nic:?},{r_nic:?}) resume_at_ns");
+                assert_eq!(r.error_count, q_err, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) error_count");
+                assert_eq!(r.cooldown_ns, q_cd, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) cooldown_ns");
+                assert_eq!(r.paused, q_paused, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) paused");
+                assert_eq!(r.resume_at_ns, q_resume, "step {step_idx}: rail ({seg_id:?},{l_nic:?},{r_nic:?}) resume_at_ns");
             }
             None => {
-                assert_eq!(q_err, 0, "step {step_idx}: missing rail ({l_nic:?},{r_nic:?}) has nonzero quint error_count");
-                assert!(!q_paused, "step {step_idx}: missing rail ({l_nic:?},{r_nic:?}) is paused in quint");
+                assert_eq!(q_err, 0, "step {step_idx}: missing rail ({seg_id:?},{l_nic:?},{r_nic:?}) has nonzero quint error_count");
+                assert!(!q_paused, "step {step_idx}: missing rail ({seg_id:?},{l_nic:?},{r_nic:?}) is paused in quint");
             }
         }
     }
@@ -222,7 +224,11 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
 fn replay_itf_trace(trace: &ItfTrace) {
     let cfg = quint_model_config();
     let block_size = cfg.block_size;
+    let topo = Topology::synthetic(2, 1, 100);
     let mut machine = ProtocolMachine::new(cfg);
+    machine.load_local_topology(&topo);
+    machine.load_peer_topology(SegmentId(1), &topo, &topo);
+    machine.load_peer_topology(SegmentId(2), &topo, &topo);
 
     let batch_id = machine
         .step(EngineAction::AllocateBatch { max_size: 64 })
@@ -267,7 +273,7 @@ fn replay_itf_trace(trace: &ItfTrace) {
                 // No SIEVE hack: Rust's real deterministic SIEVE algorithm is tested directly!
                 let path = PostPath {
                     local_nic: NicId(a1 as usize),
-                    remote_segment: SegmentId(1),
+                    remote_segment: SegmentId(a3),
                     remote_nic: NicId(a2 as usize),
                 };
                 machine
@@ -335,11 +341,14 @@ fn replay_itf_trace(trace: &ItfTrace) {
             "RailRecover" => {
                 machine
                     .step(EngineAction::RailRecover {
-                        remote_segment: SegmentId(1),
+                        remote_segment: SegmentId(a3),
                         local_nic: NicId(a1 as usize),
                         remote_nic: NicId(a2 as usize),
                     })
                     .unwrap();
+            }
+            "RefreshPeerTopology" => {
+                machine.load_peer_topology(SegmentId(a1), &topo, &topo);
             }
             other => panic!("unknown Quint action kind: {other}"),
         }
@@ -415,6 +424,8 @@ fn quint_observation_coverage_traces_conform() {
         "obs_partial_fail_then_ok",
         "obs_rail_paused",
         "obs_timeout_occurred",
+        "obs_evict_while_handshaking",
+        "obs_multi_peer_rail_isolation",
     ];
 
     let tmp_dir = tempfile::tempdir().unwrap();

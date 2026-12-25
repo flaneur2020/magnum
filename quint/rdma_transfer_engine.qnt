@@ -25,8 +25,9 @@ module rdma_transfer_engine {
   type TaskId = int
   type SliceId = int
   type EndpointId = int
+  type SegmentId = int
   type NicId = int
-  type Path = { local_nic: NicId, remote_nic: NicId }
+  type Path = { remote_seg: SegmentId, local_nic: NicId, remote_nic: NicId }
 
   type SliceState =
     | SQueued
@@ -110,15 +111,22 @@ module rdma_transfer_engine {
   var sieve_waiting: Set[EndpointId]
   var rails: Path -> RailRec
   var quota_active: NicId -> int
+  var pending_handshakes: Set[EndpointId]
+  var inflight_wrs: Set[SliceId]
   var last_action: ActionTag
 
   // =========================================================================
   // Pure helpers
   // =========================================================================
+  pure val REMOTE_SEGS: Set[SegmentId] = Set(1, 2)
   pure val ALL_NICS: Set[NicId] = 0.to(NUM_NICS - 1)
   pure val ALL_QPS: Set[int] = 0.to(NUM_QPS - 1)
   pure val ALL_PATHS: Set[Path] =
-    tuples(ALL_NICS, ALL_NICS).map(((l, r)) => { local_nic: l, remote_nic: r })
+    tuples(REMOTE_SEGS, ALL_NICS, ALL_NICS).map(((s, l, r)) => {
+      remote_seg: s,
+      local_nic: l,
+      remote_nic: r
+    })
 
   pure def emptyQpDepths: int -> int =
     ALL_QPS.mapBy(_ => 0)
@@ -307,6 +315,8 @@ module rdma_transfer_engine {
     sieve_waiting' = Set(),
     rails' = initRails,
     quota_active' = initQuota,
+    pending_handshakes' = Set(),
+    inflight_wrs' = Set(),
     last_action' = { kind: "Init", arg1: 0, arg2: 0, arg3: 0, arg4: 0 },
   }
 
@@ -330,6 +340,8 @@ module rdma_transfer_engine {
     sieve_waiting' = sieve_waiting,
     rails' = rails,
     quota_active' = quota_active,
+    pending_handshakes' = pending_handshakes,
+    inflight_wrs' = inflight_wrs,
     last_action' = { kind: "Tick", arg1: now_ns + delta, arg2: 0, arg3: 0, arg4: 0 },
   }
 
@@ -374,6 +386,8 @@ module rdma_transfer_engine {
       sieve_waiting' = sieve_waiting,
       rails' = rails,
       quota_active' = quota_active,
+      pending_handshakes' = pending_handshakes,
+      inflight_wrs' = inflight_wrs,
       last_action' = { kind: "SubmitTask", arg1: nSlices, arg2: now_ns, arg3: 0, arg4: 0 },
     }
   }
@@ -417,17 +431,20 @@ module rdma_transfer_engine {
       sieve_waiting' = base.waiting,
       rails' = rails,
       quota_active' = quota_active,
+      pending_handshakes' = pending_handshakes.union(Set(epId)),
+      inflight_wrs' = inflight_wrs,
       last_action' = {
         kind: "CreateEndpoint",
         arg1: path.local_nic,
         arg2: path.remote_nic,
-        arg3: 0,
+        arg3: path.remote_seg,
         arg4: 0
       },
     }
   }
 
   action endpointConnected(epId: EndpointId): bool = all {
+    pending_handshakes.contains(epId),
     endpoints.keys().contains(epId),
     endpoints.get(epId).status == EHandshaking,
     now_ns' = now_ns,
@@ -444,10 +461,13 @@ module rdma_transfer_engine {
     sieve_waiting' = sieve_waiting,
     rails' = rails,
     quota_active' = quota_active,
+    pending_handshakes' = pending_handshakes.exclude(Set(epId)),
+    inflight_wrs' = inflight_wrs,
     last_action' = { kind: "EndpointConnected", arg1: epId, arg2: 0, arg3: 0, arg4: 0 },
   }
 
   action endpointConnectFailed(epId: EndpointId): bool = all {
+    pending_handshakes.contains(epId),
     endpoints.keys().contains(epId),
     endpoints.get(epId).status == EHandshaking,
     val ep = endpoints.get(epId)
@@ -469,6 +489,8 @@ module rdma_transfer_engine {
       sieve_waiting' = removed.waiting,
       rails' = rails.put(ep.path, markRailFailed(rails.get(ep.path), now_ns)),
       quota_active' = quota_active,
+      pending_handshakes' = pending_handshakes.exclude(Set(epId)),
+      inflight_wrs' = inflight_wrs,
       last_action' = { kind: "EndpointConnectFailed", arg1: epId, arg2: now_ns, arg3: 0, arg4: 0 },
     }
   }
@@ -508,12 +530,15 @@ module rdma_transfer_engine {
         sieve_waiting' = sieve_waiting,
         rails' = rails,
         quota_active' = quota_active.put(nic, quota_active.get(nic) + SLICE_LEN),
+        pending_handshakes' = pending_handshakes,
+        inflight_wrs' = inflight_wrs.union(Set(sid)),
         last_action' = { kind: "ScheduleSlice", arg1: sid, arg2: epId, arg3: qp, arg4: now_ns },
       }
     }
   }
 
   action completeSliceOk(sid: SliceId): bool = all {
+    inflight_wrs.contains(sid),
     slices.keys().contains(sid),
     val sl = slices.get(sid)
     all {
@@ -541,12 +566,15 @@ module rdma_transfer_engine {
         sieve_waiting' = sieve_waiting,
         rails' = rails,
         quota_active' = quota_active.put(nic, quota_active.get(nic) - SLICE_LEN),
+        pending_handshakes' = pending_handshakes,
+        inflight_wrs' = inflight_wrs.exclude(Set(sid)),
         last_action' = { kind: "CompleteSliceOk", arg1: sid, arg2: now_ns, arg3: 0, arg4: 0 },
       }
     }
   }
 
   action completeSliceErr(sid: SliceId, isFlush: bool): bool = all {
+    inflight_wrs.contains(sid),
     slices.keys().contains(sid),
     val sl = slices.get(sid)
     all {
@@ -600,6 +628,8 @@ module rdma_transfer_engine {
         sieve_waiting' = sv.waiting,
         rails' = nextRails,
         quota_active' = quota_active.put(nic, quota_active.get(nic) - SLICE_LEN),
+        pending_handshakes' = pending_handshakes,
+        inflight_wrs' = inflight_wrs.exclude(Set(sid)),
         last_action' = {
           kind: "CompleteSliceErr",
           arg1: sid,
@@ -612,6 +642,7 @@ module rdma_transfer_engine {
   }
 
   action timeoutSlice(sid: SliceId): bool = all {
+    inflight_wrs.contains(sid),
     slices.keys().contains(sid),
     val sl = slices.get(sid)
     all {
@@ -657,6 +688,8 @@ module rdma_transfer_engine {
         sieve_waiting' = sv.waiting,
         rails' = rails.put(ep.path, markRailFailed(rails.get(ep.path), now_ns)),
         quota_active' = quota_active.put(nic, quota_active.get(nic) - SLICE_LEN),
+        pending_handshakes' = pending_handshakes,
+        inflight_wrs' = inflight_wrs.exclude(Set(sid)),
         last_action' = { kind: "TimeoutSlice", arg1: sid, arg2: now_ns, arg3: 0, arg4: 0 },
       }
     }
@@ -684,6 +717,8 @@ module rdma_transfer_engine {
       sieve_waiting' = sieve_waiting.exclude(Set(epId)),
       rails' = rails,
       quota_active' = quota_active,
+      pending_handshakes' = pending_handshakes,
+      inflight_wrs' = inflight_wrs,
       last_action' = { kind: "ReclaimEndpoint", arg1: epId, arg2: 0, arg3: 0, arg4: 0 },
     }
   }
@@ -705,7 +740,37 @@ module rdma_transfer_engine {
     sieve_waiting' = sieve_waiting,
     rails' = rails.put(path, { error_count: 0, cooldown_ns: 0, paused: false, resume_at_ns: 0 }),
     quota_active' = quota_active,
-    last_action' = { kind: "RailRecover", arg1: path.local_nic, arg2: path.remote_nic, arg3: 0, arg4: 0 },
+    pending_handshakes' = pending_handshakes,
+    inflight_wrs' = inflight_wrs,
+    last_action' = {
+      kind: "RailRecover",
+      arg1: path.local_nic,
+      arg2: path.remote_nic,
+      arg3: path.remote_seg,
+      arg4: 0
+    },
+  }
+
+  // Refresh topology for peer `seg` without disturbing active cooldowns or other peers' rails.
+  action refreshPeerTopology(seg: SegmentId): bool = all {
+    REMOTE_SEGS.contains(seg),
+    now_ns' = now_ns,
+    next_task_id' = next_task_id,
+    next_slice_id' = next_slice_id,
+    next_endpoint_id' = next_endpoint_id,
+    tasks' = tasks,
+    slices' = slices,
+    endpoints' = endpoints,
+    sieve_active' = sieve_active,
+    sieve_visited' = sieve_visited,
+    sieve_order' = sieve_order,
+    sieve_hand' = sieve_hand,
+    sieve_waiting' = sieve_waiting,
+    rails' = rails,
+    quota_active' = quota_active,
+    pending_handshakes' = pending_handshakes,
+    inflight_wrs' = inflight_wrs,
+    last_action' = { kind: "RefreshPeerTopology", arg1: seg, arg2: 0, arg3: 0, arg4: 0 },
   }
 
   // =========================================================================
@@ -753,6 +818,9 @@ module rdma_transfer_engine {
 
     nondet path = ALL_PATHS.oneOf()
     railRecover(path),
+
+    nondet seg = REMOTE_SEGS.oneOf()
+    refreshPeerTopology(seg),
   }
 
   // =========================================================================
@@ -825,6 +893,18 @@ module rdma_transfer_engine {
       and activeIds.intersect(sieve_waiting).size() == 0
   }
 
+  // 8. Pending async handshakes always reference live `EHandshaking` endpoints (prevents premature reclaim)
+  val inv_pending_handshakes_integrity: bool = all {
+    pending_handshakes.subseteq(endpoints.keys()),
+    endpoints.keys().forall(epId =>
+      pending_handshakes.contains(epId) == (endpoints.get(epId).status == EHandshaking)
+    )
+  }
+
+  // 9. Tracked inflight WRs match the exact set of `SInflight` slices
+  val inv_inflight_wrs_integrity: bool =
+    inflight_wrs == slices.keys().filter(sid => slices.get(sid).state == SInflight)
+
   val all_invariants: bool = all {
     inv_slice_count_conservation,
     inv_task_terminal_consistency,
@@ -833,6 +913,8 @@ module rdma_transfer_engine {
     inv_quota_conservation,
     inv_retry_bound,
     inv_sieve_invariants,
+    inv_pending_handshakes_integrity,
+    inv_inflight_wrs_integrity,
   }
 
   // =========================================================================
@@ -861,13 +943,24 @@ module rdma_transfer_engine {
   val obs_timeout_occurred: bool =
     slices.keys().exists(sid => slices.get(sid).state == STimeout)
 
+  // Corner case 5: SIEVE evicts an endpoint while its async handshake is still pending.
+  val obs_evict_while_handshaking: bool =
+    sieve_waiting.exists(epId => pending_handshakes.contains(epId))
+
+  // Corner case 6: Peer 1's rail is paused while Peer 2's same (local_nic, remote_nic) rail stays healthy.
+  val obs_multi_peer_rail_isolation: bool =
+    ALL_NICS.exists(l => ALL_NICS.exists(r =>
+      rails.get({ remote_seg: 1, local_nic: l, remote_nic: r }).paused
+        and not(rails.get({ remote_seg: 2, local_nic: l, remote_nic: r }).paused)
+    ))
+
   // =========================================================================
   // Built-in Quint Scenario Tests
   // =========================================================================
   run happyPathTest = {
     init
       .then(submitTask(2))
-      .then(createEndpoint({ local_nic: 0, remote_nic: 0 }))
+      .then(createEndpoint({ remote_seg: 1, local_nic: 0, remote_nic: 0 }))
       .then(endpointConnected(1))
       .then(scheduleSlice(1, 1, 0))
       .then(scheduleSlice(2, 1, 1))
@@ -876,6 +969,7 @@ module rdma_transfer_engine {
       .expect(
         tasks.get(1).status == TCompleted
           and quota_active.get(0) == 0
+          and inflight_wrs.size() == 0
           and all_invariants
       )
   }
@@ -883,12 +977,12 @@ module rdma_transfer_engine {
   run retryAndFailoverTest = {
     init
       .then(submitTask(1))
-      .then(createEndpoint({ local_nic: 0, remote_nic: 0 }))
+      .then(createEndpoint({ remote_seg: 1, local_nic: 0, remote_nic: 0 }))
       .then(endpointConnected(1))
       .then(scheduleSlice(1, 1, 0))
       .then(completeSliceErr(1, false))
       .then(reclaimEndpoint(1))
-      .then(createEndpoint({ local_nic: 0, remote_nic: 1 }))
+      .then(createEndpoint({ remote_seg: 1, local_nic: 0, remote_nic: 1 }))
       .then(endpointConnected(2))
       .then(scheduleSlice(1, 2, 0))
       .then(completeSliceOk(1))
@@ -903,7 +997,7 @@ module rdma_transfer_engine {
   run timeoutAndReclaimTest = {
     init
       .then(submitTask(1))
-      .then(createEndpoint({ local_nic: 0, remote_nic: 0 }))
+      .then(createEndpoint({ remote_seg: 1, local_nic: 0, remote_nic: 0 }))
       .then(endpointConnected(1))
       .then(scheduleSlice(1, 1, 0))
       .then(tick(SLICE_TIMEOUT_NS))
@@ -913,6 +1007,21 @@ module rdma_transfer_engine {
         tasks.get(1).status == TTimeout
           and not(endpoints.keys().contains(1))
           and quota_active.get(0) == 0
+          and all_invariants
+      )
+  }
+
+  run evictWhileHandshakingTest = {
+    init
+      .then(createEndpoint({ remote_seg: 1, local_nic: 0, remote_nic: 0 }))
+      .then(createEndpoint({ remote_seg: 1, local_nic: 0, remote_nic: 1 }))
+      .then(createEndpoint({ remote_seg: 2, local_nic: 0, remote_nic: 0 }))
+      // Endpoint 1 was evicted to sieve_waiting while still EHandshaking; completing it then reclaiming succeeds
+      .then(endpointConnected(1))
+      .then(reclaimEndpoint(1))
+      .expect(
+        not(endpoints.keys().contains(1))
+          and not(pending_handshakes.contains(1))
           and all_invariants
       )
   }
