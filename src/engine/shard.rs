@@ -314,6 +314,11 @@ impl EngineShard {
         }
     }
 
+    pub fn active_endpoint_count(&self) -> usize {
+        let st = self.state.lock().unwrap();
+        st.machine.state().endpoints.len()
+    }
+
     pub fn allocate_batch(&self, max_size: usize) -> Result<BatchId> {
         let mut st = self.state.lock().unwrap();
         let outcome = Self::apply_action(&mut st, EngineAction::AllocateBatch { max_size })?;
@@ -342,9 +347,9 @@ impl EngineShard {
         notification: Option<(SegmentId, Notification)>,
     ) -> Result<()> {
         let now_ns = self.ctx.clock.now_ns();
-        let outcome = {
+        let (outcome, pinned_slices) = {
             let mut st = self.state.lock().unwrap();
-            Self::apply_action(
+            let outcome = Self::apply_action(
                 &mut st,
                 EngineAction::SubmitTransfer {
                     batch_id: local_batch.raw(),
@@ -352,8 +357,20 @@ impl EngineShard {
                     notification,
                     now_ns,
                 },
-            )?
+            )?;
+            let pinned: Vec<(u64, u64)> = outcome
+                .created_slices
+                .iter()
+                .filter_map(|sid| {
+                    let s = st.machine.state().slices.get(sid)?;
+                    Some((s.source_addr, s.length))
+                })
+                .collect();
+            (outcome, pinned)
         };
+        for (src_addr, len) in pinned_slices {
+            self.ctx.registry.pin_slice(src_addr, len);
+        }
         self.execute_effects(outcome.effects)
     }
 
@@ -447,10 +464,22 @@ impl EngineShard {
         };
         let did_work = !timed_out.is_empty();
         for slice_id in timed_out {
-            let outcome = {
+            let (outcome, terminal_slice) = {
                 let mut st = self.state.lock().unwrap();
-                Self::apply_action(&mut st, EngineAction::TimeoutSlice { slice_id, now_ns })
+                let res =
+                    Self::apply_action(&mut st, EngineAction::TimeoutSlice { slice_id, now_ns });
+                let term = st
+                    .machine
+                    .state()
+                    .slices
+                    .get(&slice_id)
+                    .filter(|s| s.state.is_terminal())
+                    .map(|s| (s.source_addr, s.length));
+                (res, term)
             };
+            if let Some((src_addr, len)) = terminal_slice {
+                self.ctx.registry.unpin_slice(src_addr, len);
+            }
             match outcome {
                 Ok(out) => {
                     if let Err(e) = self.execute_effects(out.effects) {
@@ -527,10 +556,21 @@ impl EngineShard {
                 }
             };
 
-            let outcome = {
+            let (outcome, terminal_slice) = {
                 let mut st = self.state.lock().unwrap();
-                Self::apply_action(&mut st, action)
+                let res = Self::apply_action(&mut st, action);
+                let term = st
+                    .machine
+                    .state()
+                    .slices
+                    .get(&local_slice_id)
+                    .filter(|s| s.state.is_terminal())
+                    .map(|s| (s.source_addr, s.length));
+                (res, term)
             };
+            if let Some((src_addr, len)) = terminal_slice {
+                self.ctx.registry.unpin_slice(src_addr, len);
+            }
             match outcome {
                 Ok(out) => {
                     if let Err(e) = self.execute_effects(out.effects) {

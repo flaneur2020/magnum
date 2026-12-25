@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use crate::backend::{GdrRegistrationKind, MemoryRegSpec, RdmaBackend, RegisteredMr};
 use crate::control::ControlPlane;
 use crate::error::{MagnumError, Result};
-use crate::memory::{find_containing_entry, MemorySpace};
+use crate::memory::{find_containing_entry, find_containing_entry_mut, MemorySpace};
 use crate::segment::{BufferDesc, SegmentManager};
 use crate::topology::{location_mem_type, MemType, Topology};
 use crate::types::{GdrMode, MemoryOptions, MrHandle, OpCode, TransferRequest, TransportType};
@@ -32,6 +32,8 @@ struct RegisteredBufferMeta {
     staging_location: Option<String>,
     /// Serializes concurrent `unregister` calls on the same address across the HCA deregister call.
     unregistering: bool,
+    /// Number of non-terminal (`Queued` or `Inflight`) transfer slices currently referencing this buffer.
+    active_pins: usize,
 }
 
 #[derive(Default)]
@@ -246,6 +248,12 @@ impl MemoryRegistry {
                 .registered
                 .get_mut(&addr)
                 .ok_or_else(|| MagnumError::NotFound(format!("registered buffer at {addr:#x}")))?;
+            if meta.active_pins > 0 {
+                return Err(MagnumError::Busy(format!(
+                    "buffer at {addr:#x} has {} active transfer slice(s)",
+                    meta.active_pins
+                )));
+            }
             if meta.unregistering {
                 return Err(MagnumError::Busy(format!(
                     "unregister already in progress for buffer at {addr:#x}"
@@ -360,6 +368,49 @@ impl MemoryRegistry {
         Ok(())
     }
 
+    /// Increment the active-transfer pin count on the local buffer backing `[source_addr, source_addr + length)`.
+    /// Prevents `unregister`/`free` while any `Queued` or `Inflight` slice references the buffer.
+    pub fn pin_slice(&self, source_addr: u64, length: u64) {
+        if length == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        if let Some((_, &(gpu_base, _))) =
+            find_containing_entry(&st.staging_to_gpu, source_addr, length, |&(_, len)| len)
+        {
+            if let Some(meta) = st.registered.get_mut(&gpu_base) {
+                meta.active_pins += 1;
+            }
+            return;
+        }
+        if let Some((_, meta)) =
+            find_containing_entry_mut(&mut st.registered, source_addr, length, |m| m.length)
+        {
+            meta.active_pins += 1;
+        }
+    }
+
+    /// Decrement the active-transfer pin count once a slice reaches a terminal state.
+    pub fn unpin_slice(&self, source_addr: u64, length: u64) {
+        if length == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        if let Some((_, &(gpu_base, _))) =
+            find_containing_entry(&st.staging_to_gpu, source_addr, length, |&(_, len)| len)
+        {
+            if let Some(meta) = st.registered.get_mut(&gpu_base) {
+                meta.active_pins = meta.active_pins.saturating_sub(1);
+            }
+            return;
+        }
+        if let Some((_, meta)) =
+            find_containing_entry_mut(&mut st.registered, source_addr, length, |m| m.length)
+        {
+            meta.active_pins = meta.active_pins.saturating_sub(1);
+        }
+    }
+
     /// O(log N) lookup mapping a local GPU `[addr, addr + length)` range to its
     /// companion host staging buffer address, if the buffer is using host staging.
     fn staging_addr_for(&self, addr: u64, length: u64) -> Option<u64> {
@@ -428,6 +479,7 @@ impl MemoryRegistry {
                 staging_addr: None,
                 staging_location: None,
                 unregistering: false,
+                active_pins: 0,
             },
             vec![BufferDesc {
                 addr,
@@ -486,6 +538,7 @@ impl MemoryRegistry {
                 staging_addr: Some(staging_addr),
                 staging_location: Some(staging_loc.clone()),
                 unregistering: false,
+                active_pins: 0,
             },
             vec![
                 BufferDesc {

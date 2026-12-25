@@ -462,3 +462,211 @@ fn quint_observation_coverage_traces_conform() {
         replay_itf_trace(&trace);
     }
 }
+
+/// Replay Quint ITF traces from `quint/memory_registry.qnt` step-by-step against
+/// the real Rust `TransferEngine` / `MemoryRegistry` + `SimRdmaBackend` + `InMemoryControlNode`,
+/// asserting exact 1-to-1 MR count, backing-buffer count, staging metadata, and zero DMA UAF.
+#[test]
+fn quint_memory_registry_itf_traces_conform_to_rust() {
+    use magnum::backend::sim::SimRdmaFabric;
+    use magnum::control::InMemoryControlFabric;
+    use magnum::memory::MemorySpace;
+    use magnum::{MemoryOptions, TransferEngine};
+    use std::collections::BTreeMap;
+
+    let quint_ok = Command::new("quint").arg("--version").output().is_ok();
+    if !quint_ok {
+        eprintln!("skipping quint memory_registry conformance test: `quint` not found in PATH");
+        return;
+    }
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let out_pattern = tmp_dir.path().join("mem_trace_{seq}.itf.json");
+    let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("quint")
+        .join("memory_registry.qnt");
+
+    let output = Command::new("quint")
+        .arg("run")
+        .arg(&spec_path)
+        .arg("--invariant=all_invariants")
+        .arg("--max-samples=200")
+        .arg("--max-steps=35")
+        .arg("--n-traces=5")
+        .arg("--seed=0x20261225")
+        .arg(format!("--out-itf={}", out_pattern.display()))
+        .output()
+        .expect("failed to execute quint");
+
+    assert!(
+        output.status.success(),
+        "quint run memory_registry failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut replayed = 0usize;
+    for seq in 0..5 {
+        let trace_path = tmp_dir.path().join(format!("mem_trace_{seq}.itf.json"));
+        if !trace_path.exists() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&trace_path).unwrap();
+        let trace = ItfTrace::from_json_str(&raw).unwrap();
+
+        let fabric = SimRdmaFabric::new();
+        let cp_fabric = InMemoryControlFabric::new();
+        let topo = Topology::synthetic_gpu(2, 1, 2, 100);
+        let backend = fabric.attach_node("mbt-mem-node", &topo);
+        // Disable GDR so GPU buffers (`cuda:0`) deterministically use host staging
+        backend.set_gdr_capabilities(false, false);
+        let memory = backend.memory_space();
+        let control = cp_fabric.attach_node("sim://mbt-mem-node:9000");
+
+        let engine = TransferEngine::builder(
+            "mbt-mem-node",
+            topo,
+            memory.clone(),
+            backend.clone(),
+            control.clone(),
+        )
+        .build()
+        .unwrap();
+
+        // Map Quint abstract Addr (1, 2, 3) -> real allocated Rust u64 address
+        let mut slot_addrs: BTreeMap<u64, u64> = BTreeMap::new();
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap();
+            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+            let a3 = itf_as_u64(&act["arg3"]).unwrap();
+
+            match kind {
+                "Init" | "BeginUnregister" => {}
+                "AllocateDirectOk" => {
+                    let addr = engine
+                        .allocate_local_memory(
+                            4096,
+                            MemoryOptions {
+                                location: "cpu:0".into(),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    slot_addrs.insert(a1, addr);
+                }
+                "AllocateDirectRollback" => {
+                    control.set_fail_next_publish(1);
+                    let res = engine.allocate_local_memory(
+                        4096,
+                        MemoryOptions {
+                            location: "cpu:0".into(),
+                            ..Default::default()
+                        },
+                    );
+                    control.set_fail_next_publish(0);
+                    assert!(res.is_err(), "step {step_idx}: expected rollback error");
+                }
+                "AllocateStagedOk" => {
+                    let addr = engine
+                        .allocate_local_memory(
+                            4096,
+                            MemoryOptions {
+                                location: "cuda:0".into(),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    slot_addrs.insert(a1, addr);
+                }
+                "AllocateStagedRollback" => {
+                    control.set_fail_next_publish(1);
+                    let res = engine.allocate_local_memory(
+                        4096,
+                        MemoryOptions {
+                            location: "cuda:0".into(),
+                            ..Default::default()
+                        },
+                    );
+                    control.set_fail_next_publish(0);
+                    assert!(res.is_err(), "step {step_idx}: expected staged rollback error");
+                }
+                "FinishUnregisterHcaErr" => {
+                    let addr = *slot_addrs.get(&a1).unwrap();
+                    backend.configure_faults(|f| f.fail_next_dereg_mr = 1);
+                    let res = engine.free_local_memory(addr);
+                    backend.configure_faults(|f| f.fail_next_dereg_mr = 0);
+                    assert!(res.is_err(), "step {step_idx}: expected HCA dereg error");
+                }
+                "FinishUnregisterOk" => {
+                    let addr = *slot_addrs.get(&a1).unwrap();
+                    let also_free = a2 != 0;
+                    let publish_ok = a3 != 0;
+                    if !publish_ok {
+                        control.set_fail_next_publish(1);
+                    }
+                    let res = if also_free {
+                        engine.free_local_memory(addr)
+                    } else {
+                        engine.unregister_local_memory(addr)
+                    };
+                    control.set_fail_next_publish(0);
+                    if publish_ok {
+                        res.unwrap();
+                    } else {
+                        assert!(res.is_err(), "step {step_idx}: expected publish error");
+                    }
+                    if also_free {
+                        slot_addrs.remove(&a1);
+                    }
+                }
+                "FreeUnregistered" => {
+                    let addr = slot_addrs.remove(&a1).unwrap();
+                    engine.free_local_memory(addr).unwrap();
+                }
+                other => panic!("unknown memory_registry action: {other}"),
+            }
+
+            // Assert exact 1-to-1 state match with Quint after every step!
+            let q_mrs = itf_as_map(&qstate["hca_mrs"]).unwrap();
+            let q_backing = itf_as_set(&qstate["backing_mem"]).unwrap();
+            let q_reg = itf_as_map(&qstate["reg_state"]).unwrap();
+
+            assert_eq!(
+                backend.live_mr_count(),
+                q_mrs.len(),
+                "trace {seq} step {step_idx} ({kind}): live_mr_count mismatch"
+            );
+            assert_eq!(
+                memory.live_buffer_count(),
+                q_backing.len(),
+                "trace {seq} step {step_idx} ({kind}): live_buffer_count mismatch"
+            );
+            // DMA UAF invariant: every live MR must point to live backing memory
+            for (mr_addr, mr_len) in backend.live_mr_entries() {
+                assert!(
+                    memory.contains(mr_addr, mr_len),
+                    "trace {seq} step {step_idx} ({kind}): DMA UAF detected!"
+                );
+            }
+            // Verify staging metadata matches Quint's `reg_state[a].staged`
+            for pair in q_reg {
+                let q_addr = itf_as_u64(&pair[0]).unwrap();
+                let staged = pair[1]["staged"].as_bool().unwrap();
+                let real_addr = *slot_addrs.get(&q_addr).unwrap();
+                let info = engine
+                    .local_buffer_info(real_addr)
+                    .expect("expected registered LocalBufferInfo");
+                assert_eq!(
+                    info.staging_addr.is_some(),
+                    staged,
+                    "trace {seq} step {step_idx} ({kind}): staged mismatch for addr {q_addr}"
+                );
+            }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}

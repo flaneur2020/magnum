@@ -21,6 +21,13 @@ module memory_registry {
     status: RegStatus
   }
 
+  type ActionTag = {
+    kind: str,
+    arg1: int,
+    arg2: int,
+    arg3: int
+  }
+
   pure val USER_ADDRS: Set[Addr] = Set(1, 2, 3)
   pure val STAGING_OFFSET: int = 10
 
@@ -40,6 +47,7 @@ module memory_registry {
   var hca_mrs: MrHandle -> Addr
   var reg_state: Addr -> RegEntry
   var published: Set[Addr]
+  var last_action: ActionTag
 
   action init = all {
     next_mr' = 1,
@@ -47,6 +55,7 @@ module memory_registry {
     hca_mrs' = Map(),
     reg_state' = Map(),
     published' = Set(),
+    last_action' = { kind: "Init", arg1: 0, arg2: 0, arg3: 0 },
   }
 
   // =========================================================================
@@ -65,6 +74,7 @@ module memory_registry {
       hca_mrs' = hca_mrs.put(h, a),
       reg_state' = reg_state.put(a, { handle: h, staged: false, status: RActive }),
       published' = published.union(Set(a)),
+      last_action' = { kind: "AllocateDirectOk", arg1: a, arg2: 0, arg3: 0 },
     }
   }
 
@@ -79,6 +89,7 @@ module memory_registry {
     hca_mrs' = hca_mrs,
     reg_state' = reg_state,
     published' = published,
+    last_action' = { kind: "AllocateDirectRollback", arg1: a, arg2: 0, arg3: 0 },
   }
 
   // Allocate GPU buffer `a` with companion NUMA-local host staging buffer `a + 10` (success path).
@@ -95,6 +106,7 @@ module memory_registry {
       hca_mrs' = hca_mrs.put(h, stg),
       reg_state' = reg_state.put(a, { handle: h, staged: true, status: RActive }),
       published' = published.union(Set(a)),
+      last_action' = { kind: "AllocateStagedOk", arg1: a, arg2: 0, arg3: 0 },
     }
   }
 
@@ -109,6 +121,7 @@ module memory_registry {
     hca_mrs' = hca_mrs,
     reg_state' = reg_state,
     published' = published,
+    last_action' = { kind: "AllocateStagedRollback", arg1: a, arg2: 0, arg3: 0 },
   }
 
   // Phase 1 of unregister: atomically claim `RUnregistering` so concurrent unregisters get `Busy`.
@@ -122,6 +135,7 @@ module memory_registry {
       hca_mrs' = hca_mrs,
       reg_state' = reg_state.put(a, { ...entry, status: RUnregistering }),
       published' = published,
+      last_action' = { kind: "BeginUnregister", arg1: a, arg2: 0, arg3: 0 },
     }
   }
 
@@ -136,6 +150,7 @@ module memory_registry {
       hca_mrs' = hca_mrs,
       reg_state' = reg_state.put(a, { ...entry, status: RActive }),
       published' = published,
+      last_action' = { kind: "FinishUnregisterHcaErr", arg1: a, arg2: 0, arg3: 0 },
     }
   }
 
@@ -156,6 +171,12 @@ module memory_registry {
       hca_mrs' = removeMrKey(hca_mrs, entry.handle),
       reg_state' = removeRegKey(reg_state, a),
       published' = if (publishOk) published.exclude(Set(a)) else published,
+      last_action' = {
+        kind: "FinishUnregisterOk",
+        arg1: a,
+        arg2: if (alsoFree) 1 else 0,
+        arg3: if (publishOk) 1 else 0
+      },
     }
   }
 
@@ -169,6 +190,7 @@ module memory_registry {
     hca_mrs' = hca_mrs,
     reg_state' = reg_state,
     published' = published,
+    last_action' = { kind: "FreeUnregistered", arg1: a, arg2: 0, arg3: 0 },
   }
 
   action step = any {

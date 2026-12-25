@@ -104,6 +104,9 @@ pub struct DstSummary {
     pub batches_completed: usize,
     pub batches_failed_or_timed_out: usize,
     pub notifications_verified: usize,
+    pub staged_gpu_reads_verified: usize,
+    pub sharded_cq_adapter_batches: usize,
+    pub inflight_free_rejections: usize,
     pub wqes_delivered: usize,
     pub faults_injected: usize,
     pub handshakes_driven: usize,
@@ -131,6 +134,8 @@ struct TrackedBatch {
     dst_node: usize,
     batch_id: BatchId,
     opcode: OpCode,
+    src_addr: u64,
+    is_staged_gpu_read: bool,
     check_node: usize,
     check_addr: u64,
     expected_bytes: Vec<u8>,
@@ -306,6 +311,12 @@ impl SimWorld {
                 self.exercise_dynamic_memory_churn(&mut summary)?;
             }
 
+            // Adversarial check: attempting to unregister/free a local buffer with an active
+            // non-terminal transfer MUST be rejected with `MagnumError::Busy`.
+            if self.rng.gen_percent(20) {
+                self.exercise_adversarial_inflight_free(&mut summary)?;
+            }
+
             // Randomly flap a rail down/up
             if self.rng.gen_percent(self.cfg.fault_prob_pct / 2) {
                 let n = self.rng.gen_range(self.nodes.len());
@@ -423,13 +434,21 @@ impl SimWorld {
             }
         }
 
-        // Phase 3: Final quiescence, notification exactness, & full-stack zero-leak assertions
+        // Phase 3: Final quiescence, endpoint-leak, notification exactness, & zero-leak assertions
         for node in &self.nodes {
             let counts = node.engine.active_resource_counts();
             if !counts.is_quiescent() {
                 return Err(MagnumError::InvalidState(format!(
                     "DST seed {} failed to quiesce on {}: {:?}",
                     self.cfg.seed, node.name, counts
+                )));
+            }
+            let backend_eps = node.backend.live_initiator_endpoint_count();
+            let engine_eps = node.engine.active_endpoint_count();
+            if backend_eps != engine_eps {
+                return Err(MagnumError::InvalidState(format!(
+                    "DST seed {} endpoint leak on {}: backend_initiator_eps={backend_eps}, engine_active_eps={engine_eps}",
+                    self.cfg.seed, node.name
                 )));
             }
         }
@@ -650,17 +669,51 @@ impl SimWorld {
         };
 
         summary.batches_submitted += 1;
+        let is_staged_gpu_read = opcode == OpCode::Read
+            && self.nodes[src_node]
+                .engine
+                .local_buffer_info(src_addr)
+                .and_then(|b| b.staging_addr)
+                .is_some();
         self.tracked.push(TrackedBatch {
             src_node,
             dst_node,
             batch_id,
             opcode,
+            src_addr,
+            is_staged_gpu_read,
             check_node,
             check_addr,
             expected_bytes: payload,
             notif_name,
             verified: false,
         });
+        Ok(())
+    }
+
+    fn exercise_adversarial_inflight_free(&mut self, summary: &mut DstSummary) -> Result<()> {
+        let active: Vec<(usize, u64)> = self
+            .tracked
+            .iter()
+            .filter(|t| !t.verified)
+            .map(|t| (t.src_node, t.src_addr))
+            .collect();
+        if active.is_empty() {
+            return Ok(());
+        }
+        let (node_idx, addr) = active[self.rng.gen_range(active.len())];
+        let res = if self.rng.gen_percent(50) {
+            self.nodes[node_idx].engine.free_local_memory(addr)
+        } else {
+            self.nodes[node_idx].engine.unregister_local_memory(addr)
+        };
+        if !matches!(res, Err(MagnumError::Busy(_))) {
+            return Err(MagnumError::InvalidState(format!(
+                "DST seed {}: expected Busy when freeing/unregistering active transfer buffer {addr:#x}, got {res:?}",
+                self.cfg.seed
+            )));
+        }
+        summary.inflight_free_rejections += 1;
         Ok(())
     }
 
@@ -722,6 +775,12 @@ impl SimWorld {
                 }
                 if let Some(ref name) = t.notif_name {
                     self.expected_notifs.insert(name.clone());
+                }
+                if t.is_staged_gpu_read {
+                    summary.staged_gpu_reads_verified += 1;
+                }
+                if !self.cfg.sharded_cq {
+                    summary.sharded_cq_adapter_batches += 1;
                 }
                 summary.batches_completed += 1;
             } else {

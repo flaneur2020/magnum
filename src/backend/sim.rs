@@ -244,9 +244,21 @@ impl SimRdmaBackend {
         self.state.mrs.read().unwrap().len()
     }
 
-    /// Number of currently live QP endpoint entries in this backend.
+    /// Number of currently live QP endpoint entries in this backend (initiator + passive).
     pub fn live_endpoint_count(&self) -> usize {
         self.state.endpoints.lock().unwrap().len()
+    }
+
+    /// Number of currently live initiator QP endpoints (excluding passive responder QPs).
+    pub fn live_initiator_endpoint_count(&self) -> usize {
+        const PASSIVE_EP_BASE: u64 = 1u64 << 62;
+        self.state
+            .endpoints
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|id| id.0 < PASSIVE_EP_BASE)
+            .count()
     }
 
     /// Snapshot GDR vs host registration and byte counters for verification.

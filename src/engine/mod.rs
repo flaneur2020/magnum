@@ -317,6 +317,11 @@ impl TransferEngine {
         total
     }
 
+    /// Total number of live (non-reclaimed) initiator endpoints across all shards.
+    pub fn active_endpoint_count(&self) -> usize {
+        self.shards.iter().map(|s| s.active_endpoint_count()).sum()
+    }
+
     // =========================================================================
     // Memory management (delegated to `MemoryRegistry`)
     // =========================================================================
