@@ -15,9 +15,9 @@
 //! - [`backend`]: Pure RDMA verbs [`backend::RdmaBackend`] trait with a simulated
 //!   fabric backend and optional dynamic `libibverbs.so.1` loader (`ibverbs`).
 //! - [`control`]: Pluggable [`control::ControlPlane`] with both in-memory and
-//!   TCP/JSON RPC implementations.
-//! - [`engine`]: High-level [`engine::TransferEngine`] driving the protocol core,
-//!   RDMA backend, memory space, and control plane.
+//!   Tonic gRPC (HTTP/2 + Protobuf) implementations.
+//! - [`engine`]: Sharded, shared-nothing [`engine::TransferEngine`] driving
+//!   per-shard protocol cores, RDMA backend, memory space, and control plane.
 
 pub mod backend;
 pub mod control;

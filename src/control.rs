@@ -1,15 +1,22 @@
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::thread;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::oneshot;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::{Channel, Endpoint, Server};
+use tonic::{Code, Request, Response, Status};
 
 use crate::error::{MagnumError, Result};
-use crate::segment::{BootstrapDesc, SegmentDesc};
-use crate::types::Notification;
+use crate::segment::{BootstrapDesc, BufferDesc, DeviceDesc, MemorySegmentDesc, SegmentDesc};
+use crate::topology::{MemEntry, MemType, NicEntry, NicType, Topology, DEVICE_PRIORITY_RANKS};
+use crate::types::{NicId, Notification, TransportType};
+
+pub mod pb {
+    tonic::include_proto!("magnum.control.v1");
+}
 
 /// Callback invoked on a peer node when an initiator requests QP bootstrap.
 pub type BootstrapHandler = Arc<dyn Fn(BootstrapDesc) -> Result<BootstrapDesc> + Send + Sync>;
@@ -101,222 +108,506 @@ impl ControlPlane for InMemoryControlPlane {
     }
 }
 
-/// Wire protocol for the TCP/JSON control-plane RPC server.
-#[derive(Debug, Serialize, Deserialize)]
-enum RpcRequest {
-    GetSegmentDesc,
-    BootstrapRdma(BootstrapDesc),
-    Notify(Notification),
+// =============================================================================
+// Protobuf <-> Domain conversions
+// =============================================================================
+
+impl From<NicType> for pb::NicType {
+    fn from(value: NicType) -> Self {
+        match value {
+            NicType::Rdma => pb::NicType::Rdma,
+            NicType::Tcp => pb::NicType::Tcp,
+            NicType::Unknown => pb::NicType::Unknown,
+        }
+    }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-enum RpcResponse {
-    SegmentDesc(SegmentDesc),
-    BootstrapRdma(BootstrapDesc),
-    Ok,
-    Err(String),
+impl From<pb::NicType> for NicType {
+    fn from(value: pb::NicType) -> Self {
+        match value {
+            pb::NicType::Rdma => NicType::Rdma,
+            pb::NicType::Tcp => NicType::Tcp,
+            pb::NicType::Unknown => NicType::Unknown,
+        }
+    }
 }
 
-/// Real TCP/JSON control-plane server.
-pub struct TcpControlServer {
-    local_addr: String,
-    running: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+impl From<MemType> for pb::MemType {
+    fn from(value: MemType) -> Self {
+        match value {
+            MemType::Host => pb::MemType::Host,
+            MemType::Cuda => pb::MemType::Cuda,
+            MemType::Rocm => pb::MemType::Rocm,
+            MemType::Ascend => pb::MemType::Ascend,
+            MemType::Unknown => pb::MemType::Unknown,
+        }
+    }
 }
 
-impl TcpControlServer {
-    pub fn start(
-        bind_addr: &str,
-        segment_provider: Arc<dyn Fn() -> Result<SegmentDesc> + Send + Sync>,
-        bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>>,
-        notify_handler: Arc<RwLock<Option<NotifyHandler>>>,
-    ) -> Result<Self> {
-        let listener = TcpListener::bind(bind_addr)?;
-        listener.set_nonblocking(true)?;
-        let local_addr = listener.local_addr()?.to_string();
-        let running = Arc::new(AtomicBool::new(true));
-        let running_clone = Arc::clone(&running);
+impl From<pb::MemType> for MemType {
+    fn from(value: pb::MemType) -> Self {
+        match value {
+            pb::MemType::Host => MemType::Host,
+            pb::MemType::Cuda => MemType::Cuda,
+            pb::MemType::Rocm => MemType::Rocm,
+            pb::MemType::Ascend => MemType::Ascend,
+            pb::MemType::Unknown => MemType::Unknown,
+        }
+    }
+}
 
-        let handle = thread::spawn(move || {
-            while running_clone.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = handle_tcp_client(
-                            stream,
-                            &segment_provider,
-                            &bootstrap_handler,
-                            &notify_handler,
-                        );
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                    Err(_) => break,
+impl From<TransportType> for pb::TransportType {
+    fn from(value: TransportType) -> Self {
+        match value {
+            TransportType::Rdma => pb::TransportType::Rdma,
+            TransportType::Shm => pb::TransportType::Shm,
+            TransportType::Tcp => pb::TransportType::Tcp,
+            TransportType::Unspec => pb::TransportType::Unspec,
+        }
+    }
+}
+
+impl From<pb::TransportType> for TransportType {
+    fn from(value: pb::TransportType) -> Self {
+        match value {
+            pb::TransportType::Rdma => TransportType::Rdma,
+            pb::TransportType::Shm => TransportType::Shm,
+            pb::TransportType::Tcp => TransportType::Tcp,
+            pb::TransportType::Unspec => TransportType::Unspec,
+        }
+    }
+}
+
+impl From<&Topology> for pb::TopologyMsg {
+    fn from(topo: &Topology) -> Self {
+        let nic_list = topo
+            .nic_list
+            .iter()
+            .map(|n| pb::NicEntryMsg {
+                name: n.name.clone(),
+                pci_bus_id: n.pci_bus_id.clone(),
+                nic_type: pb::NicType::from(n.nic_type) as i32,
+                numa_node: n.numa_node as u64,
+                bw_gbps: n.bw_gbps,
+            })
+            .collect();
+
+        let mem_list = topo
+            .mem_list
+            .iter()
+            .map(|m| pb::MemEntryMsg {
+                name: m.name.clone(),
+                pci_bus_id: m.pci_bus_id.clone(),
+                mem_type: pb::MemType::from(m.mem_type) as i32,
+                numa_node: m.numa_node as u64,
+                device_list: m
+                    .device_list
+                    .iter()
+                    .map(|tier| pb::NicTierMsg {
+                        nic_ids: tier.iter().map(|id| id.0 as u64).collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        pb::TopologyMsg { nic_list, mem_list }
+    }
+}
+
+impl From<pb::TopologyMsg> for Topology {
+    fn from(msg: pb::TopologyMsg) -> Self {
+        let nic_list = msg
+            .nic_list
+            .into_iter()
+            .map(|n| NicEntry {
+                name: n.name,
+                pci_bus_id: n.pci_bus_id,
+                nic_type: pb::NicType::try_from(n.nic_type)
+                    .unwrap_or(pb::NicType::Unknown)
+                    .into(),
+                numa_node: n.numa_node as usize,
+                bw_gbps: n.bw_gbps,
+            })
+            .collect();
+
+        let mem_list = msg
+            .mem_list
+            .into_iter()
+            .map(|m| {
+                let mut device_list: [Vec<NicId>; DEVICE_PRIORITY_RANKS] =
+                    std::array::from_fn(|_| Vec::new());
+                for (i, tier) in m
+                    .device_list
+                    .into_iter()
+                    .take(DEVICE_PRIORITY_RANKS)
+                    .enumerate()
+                {
+                    device_list[i] = tier.nic_ids.into_iter().map(|id| NicId(id as usize)).collect();
                 }
-            }
-        });
+                MemEntry {
+                    name: m.name,
+                    pci_bus_id: m.pci_bus_id,
+                    mem_type: pb::MemType::try_from(m.mem_type)
+                        .unwrap_or(pb::MemType::Unknown)
+                        .into(),
+                    numa_node: m.numa_node as usize,
+                    device_list,
+                }
+            })
+            .collect();
 
-        Ok(Self {
-            local_addr,
-            running,
-            handle: Some(handle),
-        })
-    }
-
-    pub fn addr(&self) -> &str {
-        &self.local_addr
-    }
-}
-
-impl Drop for TcpControlServer {
-    fn drop(&mut self) {
-        self.running.store(false, Ordering::SeqCst);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        Topology { nic_list, mem_list }
     }
 }
 
-fn handle_tcp_client(
-    mut stream: TcpStream,
-    segment_provider: &Arc<dyn Fn() -> Result<SegmentDesc> + Send + Sync>,
-    bootstrap_handler: &Arc<RwLock<Option<BootstrapHandler>>>,
-    notify_handler: &Arc<RwLock<Option<NotifyHandler>>>,
-) -> Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let req: RpcRequest = serde_json::from_str(&line)?;
-    let resp = match req {
-        RpcRequest::GetSegmentDesc => match segment_provider() {
-            Ok(desc) => RpcResponse::SegmentDesc(desc),
-            Err(e) => RpcResponse::Err(e.to_string()),
-        },
-        RpcRequest::BootstrapRdma(desc) => {
-            let h = bootstrap_handler.read().unwrap().clone();
-            match h {
-                Some(handler) => match handler(desc) {
-                    Ok(reply) => RpcResponse::BootstrapRdma(reply),
-                    Err(e) => RpcResponse::Err(e.to_string()),
-                },
-                None => RpcResponse::Err("bootstrap handler not registered".into()),
-            }
-        }
-        RpcRequest::Notify(notif) => {
-            let h = notify_handler.read().unwrap().clone();
-            match h {
-                Some(handler) => match handler(notif) {
-                    Ok(()) => RpcResponse::Ok,
-                    Err(e) => RpcResponse::Err(e.to_string()),
-                },
-                None => RpcResponse::Err("notify handler not registered".into()),
-            }
-        }
-    };
-    let payload = serde_json::to_string(&resp)? + "\n";
-    stream.write_all(payload.as_bytes())?;
-    stream.flush()?;
-    Ok(())
-}
+impl From<&SegmentDesc> for pb::SegmentDescMsg {
+    fn from(desc: &SegmentDesc) -> Self {
+        let buffers = desc
+            .memory
+            .buffers
+            .iter()
+            .map(|b| pb::BufferDescMsg {
+                addr: b.addr,
+                length: b.length,
+                location: b.location.clone(),
+                transports: b
+                    .transports
+                    .iter()
+                    .copied()
+                    .map(|t| pb::TransportType::from(t) as i32)
+                    .collect(),
+                rkeys: b.rkeys.clone(),
+                internal: b.internal,
+            })
+            .collect();
 
-/// TCP/JSON RPC client matching [`TcpControlServer`].
-pub struct TcpControlClient;
+        let devices = desc
+            .memory
+            .devices
+            .iter()
+            .map(|d| pb::DeviceDescMsg {
+                name: d.name.clone(),
+                lid: d.lid as u32,
+                gid: d.gid.clone(),
+            })
+            .collect();
 
-impl TcpControlClient {
-    fn call(addr: &str, req: &RpcRequest) -> Result<RpcResponse> {
-        let mut stream = TcpStream::connect(addr)?;
-        let payload = serde_json::to_string(req)? + "\n";
-        stream.write_all(payload.as_bytes())?;
-        stream.flush()?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
-    }
-
-    pub fn get_segment_desc(addr: &str) -> Result<SegmentDesc> {
-        match Self::call(addr, &RpcRequest::GetSegmentDesc)? {
-            RpcResponse::SegmentDesc(d) => Ok(d),
-            RpcResponse::Err(e) => Err(MagnumError::ControlPlane(e)),
-            _ => Err(MagnumError::ControlPlane("unexpected rpc response".into())),
-        }
-    }
-
-    pub fn bootstrap_rdma(addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
-        match Self::call(addr, &RpcRequest::BootstrapRdma(req))? {
-            RpcResponse::BootstrapRdma(d) => Ok(d),
-            RpcResponse::Err(e) => Err(MagnumError::ControlPlane(e)),
-            _ => Err(MagnumError::ControlPlane("unexpected rpc response".into())),
-        }
-    }
-
-    pub fn send_notify(addr: &str, notif: Notification) -> Result<()> {
-        match Self::call(addr, &RpcRequest::Notify(notif))? {
-            RpcResponse::Ok => Ok(()),
-            RpcResponse::Err(e) => Err(MagnumError::ControlPlane(e)),
-            _ => Err(MagnumError::ControlPlane("unexpected rpc response".into())),
+        pb::SegmentDescMsg {
+            name: desc.name.clone(),
+            machine_id: desc.machine_id.clone(),
+            memory: Some(pb::MemorySegmentDescMsg {
+                topology: Some(pb::TopologyMsg::from(&desc.memory.topology)),
+                buffers,
+                rpc_server_addr: desc.memory.rpc_server_addr.clone(),
+                devices,
+            }),
         }
     }
 }
 
-/// Complete TCP-backed [`ControlPlane`] implementation combining a local
-/// [`TcpControlServer`], [`TcpControlClient`], and a peer address directory.
-pub struct TcpControlPlane {
-    _server: TcpControlServer,
-    local_addr: String,
+impl From<pb::SegmentDescMsg> for SegmentDesc {
+    fn from(msg: pb::SegmentDescMsg) -> Self {
+        let mem = msg.memory.unwrap_or_default();
+        let topology = mem.topology.map(Topology::from).unwrap_or_default();
+        let buffers = mem
+            .buffers
+            .into_iter()
+            .map(|b| BufferDesc {
+                addr: b.addr,
+                length: b.length,
+                location: b.location,
+                transports: b
+                    .transports
+                    .into_iter()
+                    .map(|t| {
+                        pb::TransportType::try_from(t)
+                            .unwrap_or(pb::TransportType::Unspec)
+                            .into()
+                    })
+                    .collect(),
+                rkeys: b.rkeys,
+                lkeys: Vec::new(),
+                internal: b.internal,
+            })
+            .collect();
+        let devices = mem
+            .devices
+            .into_iter()
+            .map(|d| DeviceDesc {
+                name: d.name,
+                lid: d.lid as u16,
+                gid: d.gid,
+            })
+            .collect();
+
+        SegmentDesc {
+            name: msg.name,
+            machine_id: msg.machine_id,
+            memory: MemorySegmentDesc {
+                topology,
+                buffers,
+                rpc_server_addr: mem.rpc_server_addr,
+                devices,
+            },
+        }
+    }
+}
+
+impl From<BootstrapDesc> for pb::BootstrapDescMsg {
+    fn from(d: BootstrapDesc) -> Self {
+        pb::BootstrapDescMsg {
+            local_segment_name: d.local_segment_name,
+            local_nic_name: d.local_nic_name,
+            peer_segment_name: d.peer_segment_name,
+            peer_nic_name: d.peer_nic_name,
+            qp_nums: d.qp_nums,
+            notify_qp_num: d.notify_qp_num,
+            reply_msg: d.reply_msg,
+        }
+    }
+}
+
+impl From<pb::BootstrapDescMsg> for BootstrapDesc {
+    fn from(m: pb::BootstrapDescMsg) -> Self {
+        BootstrapDesc {
+            local_segment_name: m.local_segment_name,
+            local_nic_name: m.local_nic_name,
+            peer_segment_name: m.peer_segment_name,
+            peer_nic_name: m.peer_nic_name,
+            qp_nums: m.qp_nums,
+            notify_qp_num: m.notify_qp_num,
+            reply_msg: m.reply_msg,
+        }
+    }
+}
+
+impl From<Notification> for pb::NotificationMsg {
+    fn from(n: Notification) -> Self {
+        pb::NotificationMsg {
+            name: n.name,
+            msg: n.msg,
+        }
+    }
+}
+
+impl From<pb::NotificationMsg> for Notification {
+    fn from(m: pb::NotificationMsg) -> Self {
+        Notification {
+            name: m.name,
+            msg: m.msg,
+        }
+    }
+}
+
+fn magnum_err_to_status(err: MagnumError) -> Status {
+    match err {
+        MagnumError::NotFound(m) => Status::not_found(m),
+        MagnumError::InvalidArgument(m) => Status::invalid_argument(m),
+        MagnumError::InvalidState(m) => Status::failed_precondition(m),
+        MagnumError::Busy(m) => Status::resource_exhausted(m),
+        other => Status::internal(other.to_string()),
+    }
+}
+
+fn status_to_magnum_err(status: Status) -> MagnumError {
+    match status.code() {
+        Code::NotFound => MagnumError::NotFound(status.message().to_string()),
+        Code::InvalidArgument => MagnumError::InvalidArgument(status.message().to_string()),
+        Code::FailedPrecondition => MagnumError::InvalidState(status.message().to_string()),
+        Code::ResourceExhausted => MagnumError::Busy(status.message().to_string()),
+        _ => MagnumError::ControlPlane(format!("{}: {}", status.code(), status.message())),
+    }
+}
+
+fn normalize_grpc_uri(addr: &str) -> String {
+    if addr.starts_with("http://") || addr.starts_with("https://") {
+        addr.to_string()
+    } else {
+        format!("http://{addr}")
+    }
+}
+
+// =============================================================================
+// gRPC Server & Client (Tonic / HTTP2 / Protobuf)
+// =============================================================================
+
+struct GrpcControlServiceImpl {
     local_segment: Arc<RwLock<Option<SegmentDesc>>>,
-    peer_addrs: RwLock<BTreeMap<String, String>>,
     bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>>,
     notify_handler: Arc<RwLock<Option<NotifyHandler>>>,
 }
 
-impl TcpControlPlane {
+#[tonic::async_trait]
+impl pb::control_service_server::ControlService for GrpcControlServiceImpl {
+    async fn get_segment_desc(
+        &self,
+        _request: Request<pb::GetSegmentDescRequest>,
+    ) -> std::result::Result<Response<pb::SegmentDescMsg>, Status> {
+        let guard = self.local_segment.read().unwrap();
+        let desc = guard
+            .as_ref()
+            .ok_or_else(|| Status::not_found("local segment not published"))?;
+        Ok(Response::new(pb::SegmentDescMsg::from(desc)))
+    }
+
+    async fn bootstrap_rdma(
+        &self,
+        request: Request<pb::BootstrapDescMsg>,
+    ) -> std::result::Result<Response<pb::BootstrapDescMsg>, Status> {
+        let handler = self
+            .bootstrap_handler
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("bootstrap handler not registered"))?;
+        let desc = BootstrapDesc::from(request.into_inner());
+        let reply = tokio::task::spawn_blocking(move || handler(desc))
+            .await
+            .map_err(|e| Status::internal(format!("bootstrap task panicked: {e}")))?
+            .map_err(magnum_err_to_status)?;
+        Ok(Response::new(pb::BootstrapDescMsg::from(reply)))
+    }
+
+    async fn send_notify(
+        &self,
+        request: Request<pb::NotificationMsg>,
+    ) -> std::result::Result<Response<pb::Empty>, Status> {
+        let handler = self
+            .notify_handler
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("notify handler not registered"))?;
+        let notif = Notification::from(request.into_inner());
+        tokio::task::spawn_blocking(move || handler(notif))
+            .await
+            .map_err(|e| Status::internal(format!("notify task panicked: {e}")))?
+            .map_err(magnum_err_to_status)?;
+        Ok(Response::new(pb::Empty {}))
+    }
+}
+
+/// Complete gRPC-backed [`ControlPlane`] implementation powered by Tonic over HTTP/2.
+///
+/// Serves local segment metadata, QP bootstrap handshakes, and out-of-band
+/// notifications via protobuf/gRPC, and caches multiplexed HTTP/2 client
+/// channels per peer address so concurrent handshakes reuse a single connection.
+pub struct GrpcControlPlane {
+    runtime: Option<Runtime>,
+    local_addr: String,
+    local_segment: Arc<RwLock<Option<SegmentDesc>>>,
+    peer_addrs: RwLock<BTreeMap<String, String>>,
+    channels: RwLock<BTreeMap<String, Channel>>,
+    bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>>,
+    notify_handler: Arc<RwLock<Option<NotifyHandler>>>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl GrpcControlPlane {
+    /// Start a gRPC control-plane server bound to `bind_addr` (e.g. `"127.0.0.1:0"`).
     pub fn start(bind_addr: &str) -> Result<Arc<Self>> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("magnum-grpc-cp")
+            .enable_all()
+            .build()
+            .map_err(|e| MagnumError::Io(format!("failed to create tokio runtime: {e}")))?;
+
         let local_segment: Arc<RwLock<Option<SegmentDesc>>> = Arc::new(RwLock::new(None));
         let bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>> =
             Arc::new(RwLock::new(None));
         let notify_handler: Arc<RwLock<Option<NotifyHandler>>> = Arc::new(RwLock::new(None));
 
-        let seg_for_srv = Arc::clone(&local_segment);
-        let server = TcpControlServer::start(
-            bind_addr,
-            Arc::new(move || {
-                seg_for_srv
-                    .read()
-                    .unwrap()
-                    .clone()
-                    .ok_or_else(|| MagnumError::NotFound("local segment not published".into()))
-            }),
-            Arc::clone(&bootstrap_handler),
-            Arc::clone(&notify_handler),
-        )?;
+        let listener = runtime
+            .block_on(TcpListener::bind(bind_addr))
+            .map_err(|e| MagnumError::Io(format!("failed to bind gRPC listener {bind_addr}: {e}")))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| MagnumError::Io(format!("failed to query gRPC local addr: {e}")))?
+            .to_string();
 
-        let local_addr = server.addr().to_string();
+        let service = GrpcControlServiceImpl {
+            local_segment: Arc::clone(&local_segment),
+            bootstrap_handler: Arc::clone(&bootstrap_handler),
+            notify_handler: Arc::clone(&notify_handler),
+        };
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let incoming = TcpListenerStream::new(listener);
+
+        runtime.spawn(async move {
+            let _ = Server::builder()
+                .add_service(pb::control_service_server::ControlServiceServer::new(service))
+                .serve_with_incoming_shutdown(incoming, async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
         Ok(Arc::new(Self {
-            _server: server,
+            runtime: Some(runtime),
             local_addr,
             local_segment,
             peer_addrs: RwLock::new(BTreeMap::new()),
+            channels: RwLock::new(BTreeMap::new()),
             bootstrap_handler,
             notify_handler,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
         }))
+    }
+
+    fn runtime(&self) -> &Runtime {
+        self.runtime
+            .as_ref()
+            .expect("GrpcControlPlane runtime active until Drop")
     }
 
     pub fn local_addr(&self) -> &str {
         &self.local_addr
     }
 
-    /// Register a peer's `(segment_name -> tcp_rpc_addr)` mapping for discovery.
+    /// Register a peer's `(segment_name -> grpc_addr)` mapping for discovery.
     pub fn register_peer_addr(&self, segment_name: impl Into<String>, rpc_addr: impl Into<String>) {
         self.peer_addrs
             .write()
             .unwrap()
             .insert(segment_name.into(), rpc_addr.into());
     }
+
+    fn channel_for(&self, peer_addr: &str) -> Result<Channel> {
+        let uri = normalize_grpc_uri(peer_addr);
+        if let Some(ch) = self.channels.read().unwrap().get(&uri).cloned() {
+            return Ok(ch);
+        }
+
+        let endpoint = Endpoint::from_shared(uri.clone())
+            .map_err(|e| MagnumError::InvalidArgument(format!("invalid gRPC uri {uri}: {e}")))?
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15));
+
+        let ch = self
+            .runtime()
+            .block_on(endpoint.connect())
+            .map_err(|e| MagnumError::ControlPlane(format!("gRPC connect {uri} failed: {e}")))?;
+
+        let mut map = self.channels.write().unwrap();
+        let entry = map.entry(uri).or_insert_with(|| ch.clone());
+        Ok(entry.clone())
+    }
 }
 
-impl ControlPlane for TcpControlPlane {
+impl Drop for GrpcControlPlane {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+impl ControlPlane for GrpcControlPlane {
     fn publish_segment(&self, desc: SegmentDesc) -> Result<()> {
         *self.local_segment.write().unwrap() = Some(desc);
         Ok(())
@@ -330,9 +621,15 @@ impl ControlPlane for TcpControlPlane {
             .get(segment_name)
             .cloned()
             .ok_or_else(|| {
-                MagnumError::NotFound(format!("peer rpc addr for segment {segment_name}"))
+                MagnumError::NotFound(format!("peer grpc addr for segment {segment_name}"))
             })?;
-        TcpControlClient::get_segment_desc(&peer_addr)
+        let ch = self.channel_for(&peer_addr)?;
+        let mut client = pb::control_service_client::ControlServiceClient::new(ch);
+        let resp = self
+            .runtime()
+            .block_on(client.get_segment_desc(pb::GetSegmentDescRequest {}))
+            .map_err(status_to_magnum_err)?;
+        Ok(SegmentDesc::from(resp.into_inner()))
     }
 
     fn register_bootstrap_handler(&self, _rpc_addr: &str, handler: BootstrapHandler) {
@@ -344,10 +641,21 @@ impl ControlPlane for TcpControlPlane {
     }
 
     fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
-        TcpControlClient::bootstrap_rdma(peer_rpc_addr, req)
+        let ch = self.channel_for(peer_rpc_addr)?;
+        let mut client = pb::control_service_client::ControlServiceClient::new(ch);
+        let resp = self
+            .runtime()
+            .block_on(client.bootstrap_rdma(pb::BootstrapDescMsg::from(req)))
+            .map_err(status_to_magnum_err)?;
+        Ok(BootstrapDesc::from(resp.into_inner()))
     }
 
     fn send_notify(&self, peer_rpc_addr: &str, notif: Notification) -> Result<()> {
-        TcpControlClient::send_notify(peer_rpc_addr, notif)
+        let ch = self.channel_for(peer_rpc_addr)?;
+        let mut client = pb::control_service_client::ControlServiceClient::new(ch);
+        self.runtime()
+            .block_on(client.send_notify(pb::NotificationMsg::from(notif)))
+            .map_err(status_to_magnum_err)?;
+        Ok(())
     }
 }

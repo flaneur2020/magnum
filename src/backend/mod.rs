@@ -36,6 +36,8 @@ pub struct RegisteredMr {
 /// Concrete RDMA Work Request handed to [`RdmaBackend::post_rdma`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RdmaWr {
+    /// Owning engine shard ID (routes completions to that shard's CQ).
+    pub shard_id: usize,
     pub slice_id: SliceId,
     pub ep_id: EndpointId,
     pub qp_index: usize,
@@ -94,6 +96,20 @@ pub trait RdmaBackend: Send + Sync {
 
     /// Poll up to `max_entries` work completions.
     fn poll_cq(&self, max_entries: usize) -> Result<Vec<RdmaWorkCompletion>>;
+
+    /// Whether this backend supports independent per-shard CQ polling via [`Self::poll_cq_shard`].
+    fn supports_sharded_cq(&self) -> bool {
+        false
+    }
+
+    /// Poll up to `max_entries` work completions belonging to `shard_id`.
+    fn poll_cq_shard(
+        &self,
+        _shard_id: usize,
+        max_entries: usize,
+    ) -> Result<Vec<RdmaWorkCompletion>> {
+        self.poll_cq(max_entries)
+    }
 
     /// Send an RDMA/control notification to a remote segment.
     fn send_notification(&self, peer_segment: &str, notif: Notification) -> Result<()>;

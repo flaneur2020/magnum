@@ -56,7 +56,7 @@ impl SimRdmaFabric {
             memory,
             mrs: RwLock::new(BTreeMap::new()),
             endpoints: Mutex::new(BTreeMap::new()),
-            cq: Mutex::new(VecDeque::new()),
+            shard_cqs: RwLock::new(BTreeMap::new()),
             notifications: Mutex::new(VecDeque::new()),
             faults: Mutex::new(SimFaultConfig::default()),
             next_mr_handle: AtomicU64::new(1),
@@ -116,13 +116,28 @@ struct SimNodeState {
     memory: Arc<SimMemorySpace>,
     mrs: RwLock<BTreeMap<MrHandle, RegisteredMr>>,
     endpoints: Mutex<BTreeMap<EndpointId, SimEndpoint>>,
-    cq: Mutex<VecDeque<RdmaWorkCompletion>>,
+    shard_cqs: RwLock<BTreeMap<usize, Arc<Mutex<VecDeque<RdmaWorkCompletion>>>>>,
     notifications: Mutex<VecDeque<Notification>>,
     faults: Mutex<SimFaultConfig>,
     next_mr_handle: AtomicU64,
 }
 
 impl SimNodeState {
+    fn cq_for_shard(&self, shard_id: usize) -> Arc<Mutex<VecDeque<RdmaWorkCompletion>>> {
+        if let Some(q) = self.shard_cqs.read().unwrap().get(&shard_id) {
+            return Arc::clone(q);
+        }
+        let mut map = self.shard_cqs.write().unwrap();
+        Arc::clone(
+            map.entry(shard_id)
+                .or_insert_with(|| Arc::new(Mutex::new(VecDeque::new()))),
+        )
+    }
+
+    fn push_cq(&self, shard_id: usize, wc: RdmaWorkCompletion) {
+        let q = self.cq_for_shard(shard_id);
+        q.lock().unwrap().push_back(wc);
+    }
     fn validate_lkey(&self, addr: u64, len: u64, nic: NicId, lkey: u32) -> bool {
         let mrs = self.mrs.read().unwrap();
         mrs.values().any(|mr| {
@@ -197,18 +212,24 @@ impl SimRdmaBackend {
         };
 
         if is_reset {
-            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                slice_id: wr.slice_id,
-                status: WcStatus::FlushErr,
-            });
+            self.state.push_cq(
+                wr.shard_id,
+                RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: WcStatus::FlushErr,
+                },
+            );
             return Ok(true);
         }
 
         if let Some(err_status) = inject_err {
-            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                slice_id: wr.slice_id,
-                status: err_status,
-            });
+            self.state.push_cq(
+                wr.shard_id,
+                RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: err_status,
+                },
+            );
             return Ok(true);
         }
 
@@ -221,10 +242,13 @@ impl SimRdmaBackend {
             let mut faults = self.state.faults.lock().unwrap();
             if faults.fail_next_wqes > 0 {
                 faults.fail_next_wqes -= 1;
-                self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                    slice_id: wr.slice_id,
-                    status: WcStatus::RetryExceeded,
-                });
+                self.state.push_cq(
+                    wr.shard_id,
+                    RdmaWorkCompletion {
+                        slice_id: wr.slice_id,
+                        status: WcStatus::RetryExceeded,
+                    },
+                );
                 return Ok(());
             }
             if faults.down_rails.contains(&(
@@ -232,10 +256,13 @@ impl SimRdmaBackend {
                 wr.peer_segment_name.clone(),
                 wr.remote_nic,
             )) {
-                self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                    slice_id: wr.slice_id,
-                    status: WcStatus::RetryExceeded,
-                });
+                self.state.push_cq(
+                    wr.shard_id,
+                    RdmaWorkCompletion {
+                        slice_id: wr.slice_id,
+                        status: WcStatus::RetryExceeded,
+                    },
+                );
                 return Ok(());
             }
         }
@@ -244,19 +271,25 @@ impl SimRdmaBackend {
             .state
             .validate_lkey(wr.source_addr, wr.length, wr.local_nic, wr.lkey)
         {
-            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                slice_id: wr.slice_id,
-                status: WcStatus::TransportErr("invalid lkey".into()),
-            });
+            self.state.push_cq(
+                wr.shard_id,
+                RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: WcStatus::TransportErr("invalid lkey".into()),
+                },
+            );
             return Ok(());
         }
 
         let peer = self.fabric.get_node(&wr.peer_segment_name)?;
         if !peer.validate_rkey(wr.target_addr, wr.length, wr.remote_nic, wr.rkey) {
-            self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                slice_id: wr.slice_id,
-                status: WcStatus::TransportErr("invalid rkey".into()),
-            });
+            self.state.push_cq(
+                wr.shard_id,
+                RdmaWorkCompletion {
+                    slice_id: wr.slice_id,
+                    status: WcStatus::TransportErr("invalid rkey".into()),
+                },
+            );
             return Ok(());
         }
 
@@ -272,10 +305,13 @@ impl SimRdmaBackend {
             }
         }
 
-        self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-            slice_id: wr.slice_id,
-            status: WcStatus::Success,
-        });
+        self.state.push_cq(
+            wr.shard_id,
+            RdmaWorkCompletion {
+                slice_id: wr.slice_id,
+                status: WcStatus::Success,
+            },
+        );
         Ok(())
     }
 }
@@ -367,12 +403,14 @@ impl RdmaBackend for SimRdmaBackend {
             std::mem::take(&mut ep.inflight_wrs)
         };
         if !flushed.is_empty() {
-            let mut cq = self.state.cq.lock().unwrap();
             for wr in flushed {
-                cq.push_back(RdmaWorkCompletion {
-                    slice_id: wr.slice_id,
-                    status: WcStatus::FlushErr,
-                });
+                self.state.push_cq(
+                    wr.shard_id,
+                    RdmaWorkCompletion {
+                        slice_id: wr.slice_id,
+                        status: WcStatus::FlushErr,
+                    },
+                );
             }
         }
         Ok(())
@@ -390,10 +428,13 @@ impl RdmaBackend for SimRdmaBackend {
                 .get_mut(&wr.ep_id)
                 .ok_or_else(|| MagnumError::NotFound(format!("endpoint {:?}", wr.ep_id)))?;
             if ep.reset || !ep.connected {
-                self.state.cq.lock().unwrap().push_back(RdmaWorkCompletion {
-                    slice_id: wr.slice_id,
-                    status: WcStatus::FlushErr,
-                });
+                self.state.push_cq(
+                    wr.shard_id,
+                    RdmaWorkCompletion {
+                        slice_id: wr.slice_id,
+                        status: WcStatus::FlushErr,
+                    },
+                );
                 return Ok(());
             }
             let faults = self.state.faults.lock().unwrap();
@@ -407,11 +448,43 @@ impl RdmaBackend for SimRdmaBackend {
     }
 
     fn poll_cq(&self, max_entries: usize) -> Result<Vec<RdmaWorkCompletion>> {
-        let mut cq = self.state.cq.lock().unwrap();
-        let count = max_entries.min(cq.len());
+        let queues: Vec<Arc<Mutex<VecDeque<RdmaWorkCompletion>>>> = self
+            .state
+            .shard_cqs
+            .read()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        for q in queues {
+            if out.len() >= max_entries {
+                break;
+            }
+            let mut guard = q.lock().unwrap();
+            while out.len() < max_entries {
+                match guard.pop_front() {
+                    Some(wc) => out.push(wc),
+                    None => break,
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn supports_sharded_cq(&self) -> bool {
+        true
+    }
+
+    fn poll_cq_shard(&self, shard_id: usize, max_entries: usize) -> Result<Vec<RdmaWorkCompletion>> {
+        let Some(q) = self.state.shard_cqs.read().unwrap().get(&shard_id).cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut guard = q.lock().unwrap();
+        let count = max_entries.min(guard.len());
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            if let Some(wc) = cq.pop_front() {
+            if let Some(wc) = guard.pop_front() {
                 out.push(wc);
             }
         }

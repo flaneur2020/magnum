@@ -54,10 +54,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install Quint and libibverbs
+      - name: Install Quint, protoc, and libibverbs
         run: |
           npm install -g @informalsystems/quint
-          sudo apt-get update && sudo apt-get install -y libibverbs1
+          sudo apt-get update && sudo apt-get install -y libibverbs1 protobuf-compiler
 
       - name: Run unit, integration, and Quint ITF conformance tests
         run: cargo test --features ibverbs

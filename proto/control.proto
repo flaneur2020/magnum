@@ -1,0 +1,102 @@
+syntax = "proto3";
+
+package magnum.control.v1;
+
+service ControlService {
+  rpc GetSegmentDesc(GetSegmentDescRequest) returns (SegmentDescMsg);
+  rpc BootstrapRdma(BootstrapDescMsg) returns (BootstrapDescMsg);
+  rpc SendNotify(NotificationMsg) returns (Empty);
+}
+
+message Empty {}
+
+message GetSegmentDescRequest {}
+
+enum NicType {
+  NIC_TYPE_UNKNOWN = 0;
+  NIC_TYPE_RDMA = 1;
+  NIC_TYPE_TCP = 2;
+}
+
+enum MemType {
+  MEM_TYPE_UNKNOWN = 0;
+  MEM_TYPE_HOST = 1;
+  MEM_TYPE_CUDA = 2;
+  MEM_TYPE_ROCM = 3;
+  MEM_TYPE_ASCEND = 4;
+}
+
+enum TransportType {
+  TRANSPORT_TYPE_UNSPEC = 0;
+  TRANSPORT_TYPE_RDMA = 1;
+  TRANSPORT_TYPE_SHM = 2;
+  TRANSPORT_TYPE_TCP = 3;
+}
+
+message NicEntryMsg {
+  string name = 1;
+  string pci_bus_id = 2;
+  NicType nic_type = 3;
+  uint64 numa_node = 4;
+  uint64 bw_gbps = 5;
+}
+
+message NicTierMsg {
+  repeated uint64 nic_ids = 1;
+}
+
+message MemEntryMsg {
+  string name = 1;
+  string pci_bus_id = 2;
+  MemType mem_type = 3;
+  uint64 numa_node = 4;
+  repeated NicTierMsg device_list = 5;
+}
+
+message TopologyMsg {
+  repeated NicEntryMsg nic_list = 1;
+  repeated MemEntryMsg mem_list = 2;
+}
+
+message DeviceDescMsg {
+  string name = 1;
+  uint32 lid = 2;
+  string gid = 3;
+}
+
+message BufferDescMsg {
+  uint64 addr = 1;
+  uint64 length = 2;
+  string location = 3;
+  repeated TransportType transports = 4;
+  repeated uint32 rkeys = 5;
+  bool internal = 6;
+}
+
+message MemorySegmentDescMsg {
+  TopologyMsg topology = 1;
+  repeated BufferDescMsg buffers = 2;
+  string rpc_server_addr = 3;
+  repeated DeviceDescMsg devices = 4;
+}
+
+message SegmentDescMsg {
+  string name = 1;
+  string machine_id = 2;
+  MemorySegmentDescMsg memory = 3;
+}
+
+message BootstrapDescMsg {
+  string local_segment_name = 1;
+  string local_nic_name = 2;
+  string peer_segment_name = 3;
+  string peer_nic_name = 4;
+  repeated uint32 qp_nums = 5;
+  uint32 notify_qp_num = 6;
+  string reply_msg = 7;
+}
+
+message NotificationMsg {
+  string name = 1;
+  string msg = 2;
+}
