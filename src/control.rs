@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Endpoint, Server};
@@ -24,34 +24,100 @@ pub type BootstrapHandler = Arc<dyn Fn(BootstrapDesc) -> Result<BootstrapDesc> +
 /// Callback invoked on a peer node when a control-plane notification arrives.
 pub type NotifyHandler = Arc<dyn Fn(Notification) -> Result<()> + Send + Sync>;
 
-/// Control-plane abstraction for segment metadata exchange, QP bootstrap
-/// handshakes, and out-of-band notifications.
-pub trait ControlPlane: Send + Sync {
-    fn publish_segment(&self, desc: SegmentDesc) -> Result<()>;
-    fn fetch_segment(&self, segment_name: &str) -> Result<SegmentDesc>;
-    fn register_bootstrap_handler(&self, rpc_addr: &str, handler: BootstrapHandler);
-    fn register_notify_handler(&self, rpc_addr: &str, handler: NotifyHandler);
-    fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc>;
-    fn send_notify(&self, peer_rpc_addr: &str, notif: Notification) -> Result<()>;
+/// Service-discovery abstraction mapping `segment_name -> peer_rpc_addr`.
+///
+/// Decoupled from [`ControlPlane`] RPC transport so production deployments can
+/// plug in etcd, HTTP metadata servers, or DNS without touching gRPC transport code.
+pub trait PeerDirectory: Send + Sync {
+    fn register_peer(&self, segment_name: &str, rpc_addr: &str);
+    fn resolve_peer(&self, segment_name: &str) -> Result<String>;
 }
 
-/// In-memory control plane for multi-node in-process simulation and testing.
+/// Thread-safe static `(segment_name -> rpc_addr)` directory.
 #[derive(Default)]
-pub struct InMemoryControlPlane {
-    segments: RwLock<BTreeMap<String, SegmentDesc>>,
-    bootstrap_handlers: RwLock<BTreeMap<String, BootstrapHandler>>,
-    notify_handlers: RwLock<BTreeMap<String, NotifyHandler>>,
+pub struct StaticPeerDirectory {
+    peers: RwLock<BTreeMap<String, String>>,
 }
 
-impl InMemoryControlPlane {
+impl StaticPeerDirectory {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 }
 
-impl ControlPlane for InMemoryControlPlane {
+impl PeerDirectory for StaticPeerDirectory {
+    fn register_peer(&self, segment_name: &str, rpc_addr: &str) {
+        self.peers
+            .write()
+            .unwrap()
+            .insert(segment_name.to_string(), rpc_addr.to_string());
+    }
+
+    fn resolve_peer(&self, segment_name: &str) -> Result<String> {
+        self.peers
+            .read()
+            .unwrap()
+            .get(segment_name)
+            .cloned()
+            .ok_or_else(|| {
+                MagnumError::NotFound(format!("peer rpc addr for segment {segment_name}"))
+            })
+    }
+}
+
+/// Control-plane abstraction for segment metadata exchange, QP bootstrap
+/// handshakes, and out-of-band notifications.
+pub trait ControlPlane: Send + Sync {
+    /// Local RPC endpoint address advertised in this node's [`SegmentDesc`].
+    fn local_addr(&self) -> &str;
+    fn publish_segment(&self, desc: SegmentDesc) -> Result<()>;
+    fn fetch_segment(&self, segment_name: &str) -> Result<SegmentDesc>;
+    fn register_bootstrap_handler(&self, handler: BootstrapHandler);
+    fn register_notify_handler(&self, handler: NotifyHandler);
+    fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc>;
+    fn send_notify(&self, peer_rpc_addr: &str, notif: Notification) -> Result<()>;
+}
+
+// =============================================================================
+// In-memory control plane fabric (mirrors SimRdmaFabric + SimRdmaBackend)
+// =============================================================================
+
+/// Shared in-memory control-plane fabric for multi-node in-process simulation and DST.
+#[derive(Default)]
+pub struct InMemoryControlFabric {
+    segments: RwLock<BTreeMap<String, SegmentDesc>>,
+    bootstrap_handlers: RwLock<BTreeMap<String, BootstrapHandler>>,
+    notify_handlers: RwLock<BTreeMap<String, NotifyHandler>>,
+}
+
+impl InMemoryControlFabric {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Attach a node endpoint at `local_addr` (e.g. `"sim://node-a:9000"`).
+    pub fn attach_node(self: &Arc<Self>, local_addr: impl Into<String>) -> Arc<InMemoryControlNode> {
+        Arc::new(InMemoryControlNode {
+            local_addr: local_addr.into(),
+            fabric: Arc::clone(self),
+        })
+    }
+}
+
+/// Per-node handle into an [`InMemoryControlFabric`].
+pub struct InMemoryControlNode {
+    local_addr: String,
+    fabric: Arc<InMemoryControlFabric>,
+}
+
+impl ControlPlane for InMemoryControlNode {
+    fn local_addr(&self) -> &str {
+        &self.local_addr
+    }
+
     fn publish_segment(&self, desc: SegmentDesc) -> Result<()> {
-        self.segments
+        self.fabric
+            .segments
             .write()
             .unwrap()
             .insert(desc.name.clone(), desc);
@@ -59,7 +125,8 @@ impl ControlPlane for InMemoryControlPlane {
     }
 
     fn fetch_segment(&self, segment_name: &str) -> Result<SegmentDesc> {
-        self.segments
+        self.fabric
+            .segments
             .read()
             .unwrap()
             .get(segment_name)
@@ -67,22 +134,25 @@ impl ControlPlane for InMemoryControlPlane {
             .ok_or_else(|| MagnumError::NotFound(format!("segment {segment_name}")))
     }
 
-    fn register_bootstrap_handler(&self, rpc_addr: &str, handler: BootstrapHandler) {
-        self.bootstrap_handlers
+    fn register_bootstrap_handler(&self, handler: BootstrapHandler) {
+        self.fabric
+            .bootstrap_handlers
             .write()
             .unwrap()
-            .insert(rpc_addr.to_string(), handler);
+            .insert(self.local_addr.clone(), handler);
     }
 
-    fn register_notify_handler(&self, rpc_addr: &str, handler: NotifyHandler) {
-        self.notify_handlers
+    fn register_notify_handler(&self, handler: NotifyHandler) {
+        self.fabric
+            .notify_handlers
             .write()
             .unwrap()
-            .insert(rpc_addr.to_string(), handler);
+            .insert(self.local_addr.clone(), handler);
     }
 
     fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
         let handler = self
+            .fabric
             .bootstrap_handlers
             .read()
             .unwrap()
@@ -96,6 +166,7 @@ impl ControlPlane for InMemoryControlPlane {
 
     fn send_notify(&self, peer_rpc_addr: &str, notif: Notification) -> Result<()> {
         let handler = self
+            .fabric
             .notify_handlers
             .read()
             .unwrap()
@@ -495,14 +566,16 @@ impl pb::control_service_server::ControlService for GrpcControlServiceImpl {
 
 /// Complete gRPC-backed [`ControlPlane`] implementation powered by Tonic over HTTP/2.
 ///
-/// Serves local segment metadata, QP bootstrap handshakes, and out-of-band
-/// notifications via protobuf/gRPC, and caches multiplexed HTTP/2 client
-/// channels per peer address so concurrent handshakes reuse a single connection.
+/// Decouples peer service discovery ([`PeerDirectory`]) from HTTP/2 RPC transport,
+/// supports sharing an external Tokio runtime [`Handle`], and caches multiplexed
+/// client channels per peer address.
 pub struct GrpcControlPlane {
-    runtime: Option<Runtime>,
+    /// Owned runtime when created via [`Self::start`]; `None` when sharing an external runtime.
+    owned_runtime: Option<Runtime>,
+    handle: Handle,
     local_addr: String,
     local_segment: Arc<RwLock<Option<SegmentDesc>>>,
-    peer_addrs: RwLock<BTreeMap<String, String>>,
+    directory: Arc<dyn PeerDirectory>,
     channels: RwLock<BTreeMap<String, Channel>>,
     bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>>,
     notify_handler: Arc<RwLock<Option<NotifyHandler>>>,
@@ -510,7 +583,8 @@ pub struct GrpcControlPlane {
 }
 
 impl GrpcControlPlane {
-    /// Start a gRPC control-plane server bound to `bind_addr` (e.g. `"127.0.0.1:0"`).
+    /// Start a gRPC control-plane server with a dedicated Tokio runtime and
+    /// [`StaticPeerDirectory`], bound to `bind_addr` (e.g. `"127.0.0.1:0"`).
     pub fn start(bind_addr: &str) -> Result<Arc<Self>> {
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
@@ -518,13 +592,32 @@ impl GrpcControlPlane {
             .enable_all()
             .build()
             .map_err(|e| MagnumError::Io(format!("failed to create tokio runtime: {e}")))?;
+        let handle = runtime.handle().clone();
+        Self::start_inner(bind_addr, Some(runtime), handle, StaticPeerDirectory::new())
+    }
 
+    /// Start a gRPC control-plane server reusing an existing Tokio runtime [`Handle`]
+    /// and a pluggable [`PeerDirectory`] (e.g. shared static table, etcd, or HTTP).
+    pub fn start_with(
+        bind_addr: &str,
+        handle: Handle,
+        directory: Arc<dyn PeerDirectory>,
+    ) -> Result<Arc<Self>> {
+        Self::start_inner(bind_addr, None, handle, directory)
+    }
+
+    fn start_inner(
+        bind_addr: &str,
+        owned_runtime: Option<Runtime>,
+        handle: Handle,
+        directory: Arc<dyn PeerDirectory>,
+    ) -> Result<Arc<Self>> {
         let local_segment: Arc<RwLock<Option<SegmentDesc>>> = Arc::new(RwLock::new(None));
         let bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>> =
             Arc::new(RwLock::new(None));
         let notify_handler: Arc<RwLock<Option<NotifyHandler>>> = Arc::new(RwLock::new(None));
 
-        let listener = runtime
+        let listener = handle
             .block_on(TcpListener::bind(bind_addr))
             .map_err(|e| MagnumError::Io(format!("failed to bind gRPC listener {bind_addr}: {e}")))?;
         let local_addr = listener
@@ -541,7 +634,7 @@ impl GrpcControlPlane {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let incoming = TcpListenerStream::new(listener);
 
-        runtime.spawn(async move {
+        handle.spawn(async move {
             let _ = Server::builder()
                 .add_service(pb::control_service_server::ControlServiceServer::new(service))
                 .serve_with_incoming_shutdown(incoming, async {
@@ -551,10 +644,11 @@ impl GrpcControlPlane {
         });
 
         Ok(Arc::new(Self {
-            runtime: Some(runtime),
+            owned_runtime,
+            handle,
             local_addr,
             local_segment,
-            peer_addrs: RwLock::new(BTreeMap::new()),
+            directory,
             channels: RwLock::new(BTreeMap::new()),
             bootstrap_handler,
             notify_handler,
@@ -562,22 +656,14 @@ impl GrpcControlPlane {
         }))
     }
 
-    fn runtime(&self) -> &Runtime {
-        self.runtime
-            .as_ref()
-            .expect("GrpcControlPlane runtime active until Drop")
-    }
-
     pub fn local_addr(&self) -> &str {
         &self.local_addr
     }
 
-    /// Register a peer's `(segment_name -> grpc_addr)` mapping for discovery.
-    pub fn register_peer_addr(&self, segment_name: impl Into<String>, rpc_addr: impl Into<String>) {
-        self.peer_addrs
-            .write()
-            .unwrap()
-            .insert(segment_name.into(), rpc_addr.into());
+    /// Register a peer's `(segment_name -> grpc_addr)` mapping in the backing [`PeerDirectory`].
+    pub fn register_peer_addr(&self, segment_name: impl AsRef<str>, rpc_addr: impl AsRef<str>) {
+        self.directory
+            .register_peer(segment_name.as_ref(), rpc_addr.as_ref());
     }
 
     fn channel_for(&self, peer_addr: &str) -> Result<Channel> {
@@ -592,7 +678,7 @@ impl GrpcControlPlane {
             .timeout(Duration::from_secs(15));
 
         let ch = self
-            .runtime()
+            .handle
             .block_on(endpoint.connect())
             .map_err(|e| MagnumError::ControlPlane(format!("gRPC connect {uri} failed: {e}")))?;
 
@@ -607,42 +693,38 @@ impl Drop for GrpcControlPlane {
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
-        if let Some(rt) = self.runtime.take() {
+        if let Some(rt) = self.owned_runtime.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
 }
 
 impl ControlPlane for GrpcControlPlane {
+    fn local_addr(&self) -> &str {
+        &self.local_addr
+    }
+
     fn publish_segment(&self, desc: SegmentDesc) -> Result<()> {
         *self.local_segment.write().unwrap() = Some(desc);
         Ok(())
     }
 
     fn fetch_segment(&self, segment_name: &str) -> Result<SegmentDesc> {
-        let peer_addr = self
-            .peer_addrs
-            .read()
-            .unwrap()
-            .get(segment_name)
-            .cloned()
-            .ok_or_else(|| {
-                MagnumError::NotFound(format!("peer grpc addr for segment {segment_name}"))
-            })?;
+        let peer_addr = self.directory.resolve_peer(segment_name)?;
         let ch = self.channel_for(&peer_addr)?;
         let mut client = pb::control_service_client::ControlServiceClient::new(ch);
         let resp = self
-            .runtime()
+            .handle
             .block_on(client.get_segment_desc(pb::GetSegmentDescRequest {}))
             .map_err(status_to_magnum_err)?;
         Ok(SegmentDesc::from(resp.into_inner()))
     }
 
-    fn register_bootstrap_handler(&self, _rpc_addr: &str, handler: BootstrapHandler) {
+    fn register_bootstrap_handler(&self, handler: BootstrapHandler) {
         *self.bootstrap_handler.write().unwrap() = Some(handler);
     }
 
-    fn register_notify_handler(&self, _rpc_addr: &str, handler: NotifyHandler) {
+    fn register_notify_handler(&self, handler: NotifyHandler) {
         *self.notify_handler.write().unwrap() = Some(handler);
     }
 
@@ -650,7 +732,7 @@ impl ControlPlane for GrpcControlPlane {
         let ch = self.channel_for(peer_rpc_addr)?;
         let mut client = pb::control_service_client::ControlServiceClient::new(ch);
         let resp = self
-            .runtime()
+            .handle
             .block_on(client.bootstrap_rdma(pb::BootstrapDescMsg::from(req)))
             .map_err(status_to_magnum_err)?;
         Ok(BootstrapDesc::from(resp.into_inner()))
@@ -659,7 +741,7 @@ impl ControlPlane for GrpcControlPlane {
     fn send_notify(&self, peer_rpc_addr: &str, notif: Notification) -> Result<()> {
         let ch = self.channel_for(peer_rpc_addr)?;
         let mut client = pb::control_service_client::ControlServiceClient::new(ch);
-        self.runtime()
+        self.handle
             .block_on(client.send_notify(pb::NotificationMsg::from(notif)))
             .map_err(status_to_magnum_err)?;
         Ok(())

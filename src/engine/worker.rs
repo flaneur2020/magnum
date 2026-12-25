@@ -1,0 +1,183 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::engine::TransferEngine;
+use crate::error::MagnumError;
+
+/// Pluggable execution strategy for asynchronous endpoint handshakes.
+///
+/// Production engines use [`ThreadedHandshakeDriver`]; deterministic simulation
+/// tests (DST) use [`QueuedHandshakeDriver`] so zero OS threads are spawned and
+/// handshake ordering is 100% controlled by a seeded PRNG.
+pub trait HandshakeDriver: Send + Sync {
+    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>);
+}
+
+/// Default production driver: executes each handshake on a background thread.
+#[derive(Default)]
+pub struct ThreadedHandshakeDriver;
+
+impl HandshakeDriver for ThreadedHandshakeDriver {
+    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        std::thread::spawn(task);
+    }
+}
+
+/// Deterministic simulation driver: queues handshake tasks for single-threaded,
+/// seed-controlled execution (reordering, delaying, or draining on demand).
+#[derive(Default)]
+pub struct QueuedHandshakeDriver {
+    pending: Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>,
+}
+
+impl QueuedHandshakeDriver {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    /// Execute the queued handshake at `index` (allowing deterministic reordering).
+    pub fn run_at(&self, index: usize) -> bool {
+        let task = {
+            let mut q = self.pending.lock().unwrap();
+            if index >= q.len() {
+                return false;
+            }
+            q.remove(index)
+        };
+        if let Some(f) = task {
+            f();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Execute all currently queued handshakes in FIFO order.
+    pub fn drain_all(&self) -> usize {
+        let mut count = 0;
+        while self.run_at(0) {
+            count += 1;
+        }
+        count
+    }
+}
+
+impl HandshakeDriver for QueuedHandshakeDriver {
+    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        self.pending.lock().unwrap().push_back(task);
+    }
+}
+
+/// Optional observer callback invoked whenever a background shard worker encounters an error.
+pub type WorkerErrorHandler = Arc<dyn Fn(usize, &MagnumError) + Send + Sync>;
+
+/// RAII handle for background per-shard worker threads started by
+/// [`TransferEngine::start_workers`] or [`TransferEngine::start_workers_with_error_handler`].
+///
+/// Tracks worker error counts and the most recent error so background poll failures
+/// are never silently swallowed. Dropping this guard cleanly joins all threads.
+pub struct ShardedWorkerGuard {
+    engine: Arc<TransferEngine>,
+    stop: Arc<AtomicBool>,
+    error_count: Arc<AtomicU64>,
+    last_error: Arc<Mutex<Option<(usize, String)>>>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl ShardedWorkerGuard {
+    pub(crate) fn spawn(
+        engine: Arc<TransferEngine>,
+        on_error: Option<WorkerErrorHandler>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let error_count = Arc::new(AtomicU64::new(0));
+        let last_error: Arc<Mutex<Option<(usize, String)>>> = Arc::new(Mutex::new(None));
+        let num_shards = engine.num_shards();
+        engine.active_workers.store(num_shards, Ordering::SeqCst);
+
+        let mut handles = Vec::with_capacity(num_shards);
+        for shard_id in 0..num_shards {
+            let eng = Arc::clone(&engine);
+            let stop_flag = Arc::clone(&stop);
+            let err_cnt = Arc::clone(&error_count);
+            let last_err = Arc::clone(&last_error);
+            let err_cb = on_error.clone();
+
+            let handle = std::thread::Builder::new()
+                .name(format!("magnum-shard-{shard_id}"))
+                .spawn(move || {
+                    let mut idle_spins: u32 = 0;
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        match eng.poll_shard_work(shard_id) {
+                            Ok(true) => {
+                                idle_spins = 0;
+                            }
+                            Ok(false) => {
+                                idle_spins = idle_spins.saturating_add(1);
+                                if idle_spins < 16 {
+                                    std::thread::yield_now();
+                                } else {
+                                    std::thread::sleep(Duration::from_micros(100));
+                                }
+                            }
+                            Err(err) => {
+                                err_cnt.fetch_add(1, Ordering::Relaxed);
+                                *last_err.lock().unwrap() = Some((shard_id, err.to_string()));
+                                if let Some(ref cb) = err_cb {
+                                    cb(shard_id, &err);
+                                }
+                                std::thread::sleep(Duration::from_micros(100));
+                            }
+                        }
+                    }
+                })
+                .expect("failed to spawn magnum shard worker thread");
+            handles.push(handle);
+        }
+
+        Self {
+            engine,
+            stop,
+            error_count,
+            last_error,
+            handles,
+        }
+    }
+
+    /// Total number of errors observed across all background shard workers.
+    pub fn error_count(&self) -> u64 {
+        self.error_count.load(Ordering::Relaxed)
+    }
+
+    /// Most recent `(shard_id, error_message)` observed by a background worker, if any.
+    pub fn last_error(&self) -> Option<(usize, String)> {
+        self.last_error.lock().unwrap().clone()
+    }
+
+    /// Stop all shard worker threads and wait for them to exit.
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+            self.engine.active_workers.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for ShardedWorkerGuard {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}

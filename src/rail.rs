@@ -50,16 +50,22 @@ impl RailMonitor {
     }
 
     /// Initialize default full-mesh rail states and NUMA-aligned direct rails
-    /// from local and remote topologies.
+    /// from local and remote topologies (clears prior rail states).
     pub fn load_default(&mut self, local: &Topology, remote: &Topology) {
         self.rail_states.clear();
+        self.load_default_preserving(local, remote);
+    }
+
+    /// Populate full-mesh rail entries and NUMA-aligned direct rails while
+    /// preserving any existing failure / cooldown state on already-known rails.
+    pub fn load_default_preserving(&mut self, local: &Topology, remote: &Topology) {
         self.direct_rails.clear();
 
         let local_nics = local.rdma_nic_ids();
         let remote_nics = remote.rdma_nic_ids();
         for &l in &local_nics {
             for &r in &remote_nics {
-                self.rail_states.insert((l, r), RailState::default());
+                self.rail_states.entry((l, r)).or_default();
             }
         }
 

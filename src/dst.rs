@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::backend::sim::{SimRdmaBackend, SimRdmaFabric};
 use crate::backend::WcStatus;
-use crate::control::InMemoryControlPlane;
+use crate::control::InMemoryControlFabric;
 use crate::engine::{QueuedHandshakeDriver, TransferEngine};
 use crate::error::{MagnumError, Result};
 use crate::topology::Topology;
@@ -131,7 +131,7 @@ pub struct SimWorld {
 impl SimWorld {
     pub fn new(cfg: DstConfig) -> Result<Self> {
         let fabric = SimRdmaFabric::new();
-        let control = InMemoryControlPlane::new();
+        let control_fabric = InMemoryControlFabric::new();
         let clock = Arc::new(VirtualClock::new(1_000));
 
         let mut params = RdmaParams::default();
@@ -159,18 +159,19 @@ impl SimWorld {
             });
             let handshakes = QueuedHandshakeDriver::new();
 
-            let engine = TransferEngine::with_handshake_driver(
+            let control = control_fabric.attach_node(format!("sim://{name}:9000"));
+            let engine = TransferEngine::builder(
                 name.clone(),
-                format!("machine-{i}"),
-                format!("sim://{name}:9000"),
                 topo,
-                params.clone(),
                 backend.memory_space(),
                 backend.clone(),
-                control.clone(),
-                clock.clone(),
-                handshakes.clone(),
-            )?;
+                control,
+            )
+            .machine_id(format!("machine-{i}"))
+            .params(params.clone())
+            .clock(clock.clone())
+            .handshake_driver(handshakes.clone())
+            .build()?;
 
             let mut slots = Vec::with_capacity(num_slots);
             for _ in 0..num_slots {

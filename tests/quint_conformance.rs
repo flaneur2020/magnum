@@ -201,7 +201,9 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
         let q_paused = qr["paused"].as_bool().unwrap();
         let q_resume = itf_as_u64(&qr["resume_at_ns"]).unwrap();
 
-        let rr = st.rails.rail_states.get(&(l_nic, r_nic));
+        let rr = st
+            .rails_for(SegmentId(1))
+            .and_then(|rm| rm.rail_states.get(&(l_nic, r_nic)));
         match rr {
             Some(r) => {
                 assert_eq!(r.error_count, q_err, "step {step_idx}: rail ({l_nic:?},{r_nic:?}) error_count");
@@ -333,6 +335,7 @@ fn replay_itf_trace(trace: &ItfTrace) {
             "RailRecover" => {
                 machine
                     .step(EngineAction::RailRecover {
+                        remote_segment: SegmentId(1),
                         local_nic: NicId(a1 as usize),
                         remote_nic: NicId(a2 as usize),
                     })

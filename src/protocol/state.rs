@@ -169,19 +169,15 @@ pub struct EngineState {
     /// Live (non-reclaimed) endpoints. Reclaimed endpoints are garbage-collected.
     pub endpoints: BTreeMap<EndpointId, EndpointRecord>,
     pub sieve: SieveEndpointStore,
-    pub rails: RailMonitor,
+    /// Per-remote-segment rail circuit-breaker monitors (isolated per peer so
+    /// opening/failing one peer never clears or affects another peer's rails).
+    pub peer_rails: BTreeMap<SegmentId, RailMonitor>,
     pub quota: DeviceQuota,
 }
 
 impl EngineState {
     pub fn new(config: ProtocolConfig) -> Self {
         let sieve = SieveEndpointStore::new(config.max_endpoints);
-        let rails = RailMonitor::new(
-            config.rail_error_threshold,
-            config.rail_error_window_ns,
-            config.rail_cooldown_ns,
-            config.rail_max_cooldown_ns,
-        );
         Self {
             config,
             now_ns: 0,
@@ -196,8 +192,27 @@ impl EngineState {
             inflight_slices: BTreeSet::new(),
             endpoints: BTreeMap::new(),
             sieve,
-            rails,
+            peer_rails: BTreeMap::new(),
             quota: DeviceQuota::default(),
         }
+    }
+
+    /// Read-only access to the [`RailMonitor`] for a specific peer segment.
+    pub fn rails_for(&self, remote_segment: SegmentId) -> Option<&RailMonitor> {
+        self.peer_rails.get(&remote_segment)
+    }
+
+    /// Mutable access to the [`RailMonitor`] for a specific peer segment,
+    /// initializing it lazily with protocol cooldown parameters if absent.
+    pub fn rails_for_mut(&mut self, remote_segment: SegmentId) -> &mut RailMonitor {
+        let cfg = &self.config;
+        self.peer_rails.entry(remote_segment).or_insert_with(|| {
+            RailMonitor::new(
+                cfg.rail_error_threshold,
+                cfg.rail_error_window_ns,
+                cfg.rail_cooldown_ns,
+                cfg.rail_max_cooldown_ns,
+            )
+        })
     }
 }

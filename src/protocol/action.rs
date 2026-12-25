@@ -85,8 +85,9 @@ pub enum EngineAction {
     /// Reclaim and garbage-collect a waiting endpoint once `inflight_count == 0`.
     ReclaimEndpoint { ep_id: EndpointId },
 
-    /// Explicitly mark a rail recovered.
+    /// Explicitly mark a rail recovered for a specific peer segment.
     RailRecover {
+        remote_segment: SegmentId,
         local_nic: NicId,
         remote_nic: NicId,
     },
@@ -99,6 +100,8 @@ pub struct StepOutcome {
     pub effects: Vec<EngineEffect>,
     pub created_batch: Option<BatchId>,
     pub created_endpoint: Option<EndpointId>,
+    /// Slices newly created by `SubmitTransfer`, in request order.
+    pub created_slices: Vec<SliceId>,
     /// For `ScheduleSlice`: `true` if posted, `false` on QP backpressure.
     pub scheduled: bool,
 }

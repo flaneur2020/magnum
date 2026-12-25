@@ -3,14 +3,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::backend::{
-    GdrRegistrationKind, MemoryRegSpec, RdmaBackend, RdmaWorkCompletion, RdmaWr, RegisteredMr,
-    WcStatus,
+    BackendCapabilities, GdrRegistrationKind, MemoryRegSpec, RdmaBackend, RdmaWorkCompletion,
+    RdmaWr, RegisteredMr, WcStatus,
 };
 use crate::error::{MagnumError, Result};
 use crate::memory::{MemorySpace, SimMemorySpace};
 use crate::segment::DeviceDesc;
 use crate::topology::{MemType, Topology};
-use crate::types::{EndpointId, MrHandle, NicId, Notification, OpCode, Permission};
+use crate::types::{EndpointId, MrHandle, NicId, Notification, OpCode};
 
 /// Observability counters for GPUDirect RDMA vs host RDMA activity on [`SimRdmaBackend`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -391,32 +391,15 @@ impl RdmaBackend for SimRdmaBackend {
         self.state.devices.clone()
     }
 
-    fn register_memory(&self, addr: u64, length: u64, perm: Permission) -> Result<RegisteredMr> {
-        let mem_type = self
-            .state
-            .memory
-            .mem_type_of(addr, length)
-            .unwrap_or(MemType::Host);
-        let device_id = self.state.memory.device_id_of(addr, length).unwrap_or(0);
-        self.register_memory_with_spec(&MemoryRegSpec {
-            addr,
-            length,
-            perm,
-            mem_type,
-            device_id,
-            dmabuf: None,
-        })
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            sharded_cq: true,
+            gdr: self.state.gdr_supported.load(Ordering::SeqCst),
+            dmabuf: self.state.dmabuf_supported.load(Ordering::SeqCst),
+        }
     }
 
-    fn supports_gdr(&self) -> bool {
-        self.state.gdr_supported.load(Ordering::SeqCst)
-    }
-
-    fn supports_dmabuf(&self) -> bool {
-        self.state.dmabuf_supported.load(Ordering::SeqCst)
-    }
-
-    fn register_memory_with_spec(&self, spec: &MemoryRegSpec) -> Result<RegisteredMr> {
+    fn register_memory(&self, spec: &MemoryRegSpec) -> Result<RegisteredMr> {
         if !self.state.memory.contains(spec.addr, spec.length) {
             return Err(MagnumError::NotFound(format!(
                 "buffer out of bounds: addr={:#x}, length={}",
@@ -424,13 +407,14 @@ impl RdmaBackend for SimRdmaBackend {
             )));
         }
 
+        let caps = self.capabilities();
         let gdr_kind = if spec.mem_type.is_device() {
-            if !self.supports_gdr() {
+            if !caps.gdr {
                 return Err(MagnumError::Transport(
                     "GPUDirect RDMA not supported on this simulated HCA".into(),
                 ));
             }
-            if self.supports_dmabuf() && spec.dmabuf.is_some() {
+            if caps.dmabuf && spec.dmabuf.is_some() {
                 self.state
                     .dmabuf_registrations
                     .fetch_add(1, Ordering::SeqCst);
@@ -570,7 +554,26 @@ impl RdmaBackend for SimRdmaBackend {
         self.execute_wr_now(wr)
     }
 
-    fn poll_cq(&self, max_entries: usize) -> Result<Vec<RdmaWorkCompletion>> {
+    fn poll_cq(
+        &self,
+        shard_id: Option<usize>,
+        max_entries: usize,
+    ) -> Result<Vec<RdmaWorkCompletion>> {
+        if let Some(sid) = shard_id {
+            let Some(q) = self.state.shard_cqs.read().unwrap().get(&sid).cloned() else {
+                return Ok(Vec::new());
+            };
+            let mut guard = q.lock().unwrap();
+            let count = max_entries.min(guard.len());
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                if let Some(wc) = guard.pop_front() {
+                    out.push(wc);
+                }
+            }
+            return Ok(out);
+        }
+
         let queues: Vec<Arc<Mutex<VecDeque<RdmaWorkCompletion>>>> = self
             .state
             .shard_cqs
@@ -590,25 +593,6 @@ impl RdmaBackend for SimRdmaBackend {
                     Some(wc) => out.push(wc),
                     None => break,
                 }
-            }
-        }
-        Ok(out)
-    }
-
-    fn supports_sharded_cq(&self) -> bool {
-        true
-    }
-
-    fn poll_cq_shard(&self, shard_id: usize, max_entries: usize) -> Result<Vec<RdmaWorkCompletion>> {
-        let Some(q) = self.state.shard_cqs.read().unwrap().get(&shard_id).cloned() else {
-            return Ok(Vec::new());
-        };
-        let mut guard = q.lock().unwrap();
-        let count = max_entries.min(guard.len());
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            if let Some(wc) = guard.pop_front() {
-                out.push(wc);
             }
         }
         Ok(out)

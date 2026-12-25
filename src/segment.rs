@@ -97,11 +97,31 @@ impl SegmentDesc {
         }
     }
 
-    pub fn find_buffer(&self, addr: u64, length: u64) -> Option<&BufferDesc> {
+    /// Insert a buffer while maintaining address-sorted order for O(log N) lookups.
+    pub fn add_buffer(&mut self, buf: BufferDesc) {
+        let pos = self
+            .memory
+            .buffers
+            .partition_point(|b| b.addr < buf.addr);
+        self.memory.buffers.insert(pos, buf);
+    }
+
+    /// Remove any buffer matching `(addr, length)`.
+    pub fn remove_buffer(&mut self, addr: u64, length: u64) {
         self.memory
             .buffers
-            .iter()
-            .find(|b| b.contains_range(addr, length))
+            .retain(|b| !(b.addr == addr && b.length == length));
+    }
+
+    /// Find the buffer containing `[addr, addr + length)` in O(log N) when sorted
+    /// (with a safe linear fallback if `memory.buffers` was mutated directly).
+    pub fn find_buffer(&self, addr: u64, length: u64) -> Option<&BufferDesc> {
+        let bufs = &self.memory.buffers;
+        let idx = bufs.partition_point(|b| b.addr <= addr);
+        if idx > 0 && bufs[idx - 1].contains_range(addr, length) {
+            return Some(&bufs[idx - 1]);
+        }
+        bufs.iter().find(|b| b.contains_range(addr, length))
     }
 
     pub fn find_device(&self, name: &str) -> Option<&DeviceDesc> {

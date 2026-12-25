@@ -3,7 +3,7 @@ pub mod sim;
 #[cfg(feature = "ibverbs")]
 pub mod ibv;
 
-use crate::error::{MagnumError, Result};
+use crate::error::Result;
 use crate::memory::DmaBufInfo;
 use crate::segment::DeviceDesc;
 use crate::topology::MemType;
@@ -23,6 +23,17 @@ pub enum WcStatus {
 pub struct RdmaWorkCompletion {
     pub slice_id: SliceId,
     pub status: WcStatus,
+}
+
+/// Capability flags advertised by an [`RdmaBackend`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    /// Backend maintains independent per-shard CQs (`poll_cq(Some(shard_id), ...)`).
+    pub sharded_cq: bool,
+    /// Backend supports zero-copy GPUDirect RDMA (DMA-BUF or peer-memory).
+    pub gdr: bool,
+    /// Backend supports Linux DMA-BUF registration (`ibv_reg_dmabuf_mr`).
+    pub dmabuf: bool,
 }
 
 /// Mechanism used to register a memory region with the RDMA HCA.
@@ -45,6 +56,20 @@ pub struct MemoryRegSpec {
     pub mem_type: MemType,
     pub device_id: usize,
     pub dmabuf: Option<DmaBufInfo>,
+}
+
+impl MemoryRegSpec {
+    /// Convenience constructor for standard host memory registration.
+    pub fn host(addr: u64, length: u64, perm: Permission) -> Self {
+        Self {
+            addr,
+            length,
+            perm,
+            mem_type: MemType::Host,
+            device_id: 0,
+            dmabuf: None,
+        }
+    }
 }
 
 /// Result of registering a local memory region across all local RDMA NICs.
@@ -80,34 +105,19 @@ pub struct RdmaWr {
 
 /// Pure RDMA verbs backend trait (MR registration, QP lifecycle, WRs/CQs, notifications).
 ///
-/// Host/simulated memory allocation and byte access are intentionally separated
-/// into [`crate::memory::MemorySpace`] so backend-specific memory representations
+/// Host/GPU memory allocation and byte access are intentionally separated into
+/// [`crate::memory::MemorySpace`] so backend-specific memory representations
 /// do not leak into the verbs interface.
 pub trait RdmaBackend: Send + Sync {
     fn devices(&self) -> Vec<DeviceDesc>;
 
-    /// Register a host memory region across all local RDMA devices.
-    fn register_memory(&self, addr: u64, length: u64, perm: Permission) -> Result<RegisteredMr>;
-
-    /// Whether this RDMA backend supports zero-copy GPUDirect RDMA (via DMA-BUF or peer-memory).
-    fn supports_gdr(&self) -> bool {
-        false
+    /// Query optional backend capabilities (sharded CQs, GPUDirect RDMA, DMA-BUF).
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::default()
     }
 
-    /// Whether this RDMA backend supports Linux DMA-BUF registration (`ibv_reg_dmabuf_mr`).
-    fn supports_dmabuf(&self) -> bool {
-        false
-    }
-
-    /// Register a host or GPU memory region using [`MemoryRegSpec`] (supports GDR/DMA-BUF).
-    fn register_memory_with_spec(&self, spec: &MemoryRegSpec) -> Result<RegisteredMr> {
-        if spec.mem_type.is_device() {
-            return Err(MagnumError::Transport(
-                "GPUDirect RDMA not supported by this RDMA backend".into(),
-            ));
-        }
-        self.register_memory(spec.addr, spec.length, spec.perm)
-    }
+    /// Register a host or GPU memory region across all local RDMA devices.
+    fn register_memory(&self, spec: &MemoryRegSpec) -> Result<RegisteredMr>;
 
     /// Unregister a previously registered memory region.
     fn unregister_memory(&self, handle: MrHandle) -> Result<()>;
@@ -141,21 +151,14 @@ pub trait RdmaBackend: Send + Sync {
     fn post_rdma(&self, wr: RdmaWr) -> Result<()>;
 
     /// Poll up to `max_entries` work completions.
-    fn poll_cq(&self, max_entries: usize) -> Result<Vec<RdmaWorkCompletion>>;
-
-    /// Whether this backend supports independent per-shard CQ polling via [`Self::poll_cq_shard`].
-    fn supports_sharded_cq(&self) -> bool {
-        false
-    }
-
-    /// Poll up to `max_entries` work completions belonging to `shard_id`.
-    fn poll_cq_shard(
+    ///
+    /// When `shard_id` is `Some(id)` and `capabilities().sharded_cq` is true,
+    /// polls only that shard's completion queue without touching other shards.
+    fn poll_cq(
         &self,
-        _shard_id: usize,
+        shard_id: Option<usize>,
         max_entries: usize,
-    ) -> Result<Vec<RdmaWorkCompletion>> {
-        self.poll_cq(max_entries)
-    }
+    ) -> Result<Vec<RdmaWorkCompletion>>;
 
     /// Send an RDMA/control notification to a remote segment.
     fn send_notification(&self, peer_segment: &str, notif: Notification) -> Result<()>;

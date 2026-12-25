@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use magnum::backend::sim::{SimRdmaBackend, SimRdmaFabric};
 use magnum::backend::GdrRegistrationKind;
-use magnum::control::{ControlPlane, GrpcControlPlane, InMemoryControlPlane};
+use magnum::control::{
+    ControlPlane, GrpcControlPlane, InMemoryControlFabric, PeerDirectory, StaticPeerDirectory,
+};
 use magnum::topology::{MemType, Topology};
 use magnum::{
     GdrMode, MemoryOptions, NicId, Notification, OpCode, RdmaParams, TransferEngine,
@@ -20,7 +22,7 @@ fn make_two_node_cluster(
     Arc<SimRdmaBackend>,
 ) {
     let fabric = SimRdmaFabric::new();
-    let control = InMemoryControlPlane::new();
+    let control = InMemoryControlFabric::new();
 
     let topo_a = Topology::synthetic(2, 2, 100);
     let topo_b = Topology::synthetic(2, 2, 100);
@@ -28,30 +30,30 @@ fn make_two_node_cluster(
     let backend_a = fabric.attach_node("node-a", &topo_a);
     let backend_b = fabric.attach_node("node-b", &topo_b);
 
-    let engine_a = TransferEngine::new(
+    let engine_a = TransferEngine::builder(
         "node-a",
-        "machine-a",
-        "sim://node-a:9000",
         topo_a,
-        params.clone(),
         backend_a.memory_space(),
         backend_a.clone(),
-        control.clone(),
-        clock.clone(),
+        control.attach_node("sim://node-a:9000"),
     )
+    .machine_id("machine-a")
+    .params(params.clone())
+    .clock(clock.clone())
+    .build()
     .unwrap();
 
-    let engine_b = TransferEngine::new(
+    let engine_b = TransferEngine::builder(
         "node-b",
-        "machine-b",
-        "sim://node-b:9000",
         topo_b,
-        params,
         backend_b.memory_space(),
         backend_b.clone(),
-        control,
-        clock,
+        control.attach_node("sim://node-b:9000"),
     )
+    .machine_id("machine-b")
+    .params(params)
+    .clock(clock)
+    .build()
     .unwrap();
 
     (engine_a, engine_b, backend_a, backend_b)
@@ -298,31 +300,28 @@ fn transfer_engine_over_real_grpc_control_plane() {
     let backend_a = fabric.attach_node("grpc-a", &topo_a);
     let backend_b = fabric.attach_node("grpc-b", &topo_b);
 
-    let addr_a = cp_a.local_addr().to_string();
     let addr_b = cp_b.local_addr().to_string();
 
-    let node_a = TransferEngine::with_system_clock(
+    let node_a = TransferEngine::builder(
         "grpc-a",
-        "m-a",
-        addr_a,
         topo_a,
-        RdmaParams::default(),
         backend_a.memory_space(),
         backend_a,
         cp_a.clone(),
     )
+    .machine_id("m-a")
+    .build()
     .unwrap();
 
-    let node_b = TransferEngine::with_system_clock(
+    let node_b = TransferEngine::builder(
         "grpc-b",
-        "m-b",
-        addr_b.clone(),
         topo_b,
-        RdmaParams::default(),
         backend_b.memory_space(),
         backend_b,
         cp_b,
     )
+    .machine_id("m-b")
+    .build()
     .unwrap();
 
     let src = node_a
@@ -408,27 +407,27 @@ fn sharded_workers_isolate_progress_and_run_concurrently_over_grpc() {
     params.workers.num_workers = 4;
     params.workers.block_size = 4096;
 
-    let node_a = TransferEngine::with_system_clock(
+    let node_a = TransferEngine::builder(
         "shard-a",
-        "m-a",
-        cp_a.local_addr().to_string(),
         topo_a,
-        params.clone(),
         backend_a.memory_space(),
         backend_a,
         cp_a,
     )
+    .machine_id("m-a")
+    .params(params.clone())
+    .build()
     .unwrap();
-    let node_b = TransferEngine::with_system_clock(
+    let node_b = TransferEngine::builder(
         "shard-b",
-        "m-b",
-        cp_b.local_addr().to_string(),
         topo_b,
-        params,
         backend_b.memory_space(),
         backend_b,
         cp_b,
     )
+    .machine_id("m-b")
+    .params(params)
+    .build()
     .unwrap();
 
     assert_eq!(node_a.num_shards(), 4);
@@ -559,6 +558,8 @@ fn sharded_workers_isolate_progress_and_run_concurrently_over_grpc() {
         all_shards.extend(h.join().unwrap());
     }
     assert_eq!(all_shards.len(), 4, "expected batches distributed across all 4 shards");
+    assert_eq!(workers.error_count(), 0);
+    assert!(workers.last_error().is_none());
 
     workers.stop();
     node_a.check_invariants().unwrap();
@@ -588,27 +589,27 @@ fn gpu_direct_rdma_dmabuf_and_peermem_gpu_to_gpu_over_grpc() {
     params.workers.block_size = 4096;
     params.gdr_mode = GdrMode::ForceDirect;
 
-    let node_a = TransferEngine::with_system_clock(
+    let node_a = TransferEngine::builder(
         "gpu-a",
-        "m-a",
-        cp_a.local_addr().to_string(),
         topo_a,
-        params.clone(),
         backend_a.memory_space(),
         backend_a.clone(),
         cp_a,
     )
+    .machine_id("m-a")
+    .params(params.clone())
+    .build()
     .unwrap();
-    let node_b = TransferEngine::with_system_clock(
+    let node_b = TransferEngine::builder(
         "gpu-b",
-        "m-b",
-        cp_b.local_addr().to_string(),
         topo_b,
-        params,
         backend_b.memory_space(),
         backend_b.clone(),
         cp_b,
     )
+    .machine_id("m-b")
+    .params(params)
+    .build()
     .unwrap();
 
     let gpu_opts_0 = MemoryOptions {
@@ -718,7 +719,7 @@ fn gpu_direct_rdma_dmabuf_and_peermem_gpu_to_gpu_over_grpc() {
 #[test]
 fn gpu_host_staging_fallback_and_force_direct_rejection() {
     let fabric = SimRdmaFabric::new();
-    let control = InMemoryControlPlane::new();
+    let control = InMemoryControlFabric::new();
     let clock = Arc::new(VirtualClock::new(100));
 
     let topo_a = Topology::synthetic_gpu(1, 2, 1, 200);
@@ -737,29 +738,29 @@ fn gpu_host_staging_fallback_and_force_direct_rejection() {
     params_b.workers.block_size = 4096;
     params_b.gdr_mode = GdrMode::Auto;
 
-    let node_a = TransferEngine::new(
+    let node_a = TransferEngine::builder(
         "stage-a",
-        "m-a",
-        "sim://stage-a:9000",
         topo_a.clone(),
-        params_a,
         backend_a.memory_space(),
         backend_a.clone(),
-        control.clone(),
-        clock.clone(),
+        control.attach_node("sim://stage-a:9000"),
     )
+    .machine_id("m-a")
+    .params(params_a)
+    .clock(clock.clone())
+    .build()
     .unwrap();
-    let node_b = TransferEngine::new(
+    let node_b = TransferEngine::builder(
         "stage-b",
-        "m-b",
-        "sim://stage-b:9000",
         topo_b,
-        params_b,
         backend_b.memory_space(),
         backend_b.clone(),
-        control.clone(),
-        clock.clone(),
+        control.attach_node("sim://stage-b:9000"),
     )
+    .machine_id("m-b")
+    .params(params_b)
+    .clock(clock.clone())
+    .build()
     .unwrap();
 
     let gpu_opts = MemoryOptions {
@@ -848,17 +849,17 @@ fn gpu_host_staging_fallback_and_force_direct_rejection() {
     };
     let backend_strict = fabric.attach_node("strict-no-gdr", &topo_a);
     backend_strict.set_gdr_capabilities(false, false);
-    let strict_engine = TransferEngine::new(
+    let strict_engine = TransferEngine::builder(
         "strict-no-gdr",
-        "m-s",
-        "sim://strict-no-gdr:9000",
         topo_a,
-        strict_params,
         backend_strict.memory_space(),
         backend_strict,
-        control,
-        clock,
+        control.attach_node("sim://strict-no-gdr:9000"),
     )
+    .machine_id("m-s")
+    .params(strict_params)
+    .clock(clock)
+    .build()
     .unwrap();
     let err = strict_engine
         .allocate_local_memory(4096, gpu_opts)
@@ -867,6 +868,156 @@ fn gpu_host_staging_fallback_and_force_direct_rejection() {
         err.to_string().contains("GPUDirect RDMA"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn multi_peer_rail_isolation_and_shared_grpc_runtime_directory() {
+    // Share a single Tokio runtime and a single StaticPeerDirectory across all 3 nodes
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let directory = StaticPeerDirectory::new();
+
+    let fabric = SimRdmaFabric::new();
+    let cp_a = GrpcControlPlane::start_with("127.0.0.1:0", rt.handle().clone(), directory.clone())
+        .unwrap();
+    let cp_b = GrpcControlPlane::start_with("127.0.0.1:0", rt.handle().clone(), directory.clone())
+        .unwrap();
+    let cp_c = GrpcControlPlane::start_with("127.0.0.1:0", rt.handle().clone(), directory.clone())
+        .unwrap();
+
+    directory.register_peer("peer-a", cp_a.local_addr());
+    directory.register_peer("peer-b", cp_b.local_addr());
+    directory.register_peer("peer-c", cp_c.local_addr());
+
+    let topo = Topology::synthetic(2, 2, 100);
+    let backend_a = fabric.attach_node("peer-a", &topo);
+    let backend_b = fabric.attach_node("peer-b", &topo);
+    let backend_c = fabric.attach_node("peer-c", &topo);
+
+    let mut params = RdmaParams::default();
+    params.workers.num_workers = 1;
+    params.workers.block_size = 4096;
+    params.workers.rail_error_threshold = 2;
+    params.workers.max_retry_count = 6;
+
+    let node_a = TransferEngine::builder(
+        "peer-a",
+        topo.clone(),
+        backend_a.memory_space(),
+        backend_a.clone(),
+        cp_a,
+    )
+    .params(params.clone())
+    .build()
+    .unwrap();
+    let node_b = TransferEngine::builder(
+        "peer-b",
+        topo.clone(),
+        backend_b.memory_space(),
+        backend_b,
+        cp_b,
+    )
+    .params(params.clone())
+    .build()
+    .unwrap();
+    let node_c = TransferEngine::builder(
+        "peer-c",
+        topo,
+        backend_c.memory_space(),
+        backend_c,
+        cp_c,
+    )
+    .params(params)
+    .build()
+    .unwrap();
+
+    let src_a = node_a
+        .allocate_local_memory(8192, MemoryOptions::default())
+        .unwrap();
+    let dst_b = node_b
+        .allocate_local_memory(8192, MemoryOptions::default())
+        .unwrap();
+    let dst_c = node_c
+        .allocate_local_memory(8192, MemoryOptions::default())
+        .unwrap();
+    node_a.write_local_buffer(src_a, 0, &[0x77; 8192]).unwrap();
+
+    // Fail rail (mlx5_0 -> peer-b:mlx5_0) ONLY on peer-b, then open peer-c afterward
+    backend_a.configure_faults(|f| {
+        f.down_rails
+            .insert((NicId(0), "peer-b".to_string(), NicId(0)));
+    });
+
+    let seg_b = node_a.open_segment("peer-b").unwrap();
+    let b1 = node_a.allocate_batch(1).unwrap();
+    node_a
+        .submit_transfer(
+            b1,
+            vec![TransferRequest {
+                opcode: OpCode::Write,
+                source_addr: src_a,
+                target_id: seg_b,
+                target_addr: dst_b,
+                length: 8192,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        node_a.wait_batch(b1, Duration::from_secs(5)).unwrap().status,
+        TransferStatus::Completed
+    );
+    node_a.free_batch(b1).unwrap();
+
+    // Opening peer-c MUST NOT wipe peer-b's paused rail state, AND peer-c's rails must be healthy
+    let seg_c = node_a.open_segment("peer-c").unwrap();
+    let bc = node_a.allocate_batch(1).unwrap();
+    node_a
+        .submit_transfer(
+            bc,
+            vec![TransferRequest {
+                opcode: OpCode::Write,
+                source_addr: src_a,
+                target_id: seg_c,
+                target_addr: dst_c,
+                length: 8192,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        node_a.wait_batch(bc, Duration::from_secs(5)).unwrap().status,
+        TransferStatus::Completed
+    );
+    assert_eq!(node_c.read_local_buffer(dst_c, 0, 8192).unwrap(), vec![0x77; 8192]);
+    node_a.free_batch(bc).unwrap();
+
+    // Re-run on peer-b: its down rail should still be bypassed without hitting errors
+    let b2 = node_a.allocate_batch(1).unwrap();
+    node_a
+        .submit_transfer(
+            b2,
+            vec![TransferRequest {
+                opcode: OpCode::Write,
+                source_addr: src_a,
+                target_id: seg_b,
+                target_addr: dst_b,
+                length: 8192,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        node_a.wait_batch(b2, Duration::from_secs(5)).unwrap().status,
+        TransferStatus::Completed
+    );
+    node_a.free_batch(b2).unwrap();
+
+    node_a.check_invariants().unwrap();
+    drop(node_a);
+    drop(node_b);
+    drop(node_c);
+    rt.shutdown_timeout(Duration::from_secs(2));
 }
 
 #[cfg(feature = "ibverbs")]
