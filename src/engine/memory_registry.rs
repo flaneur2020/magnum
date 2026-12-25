@@ -137,9 +137,14 @@ impl MemoryRegistry {
         Ok(addr)
     }
 
+    /// Safely free local memory: only ignores `NotFound` from `unregister` (when the
+    /// address was never registered). Any HCA deregistration failure is propagated
+    /// without freeing backing memory so an in-use MR cannot suffer DMA use-after-free.
     pub fn free(&self, addr: u64) -> Result<()> {
-        let _ = self.unregister(addr);
-        self.memory.free(addr)
+        match self.unregister(addr) {
+            Ok(()) | Err(MagnumError::NotFound(_)) => self.memory.free(addr),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn gdr_kind(&self, addr: u64) -> Option<GdrRegistrationKind> {

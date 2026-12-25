@@ -1174,6 +1174,85 @@ fn multi_peer_rail_isolation_and_shared_grpc_runtime_directory() {
     rt.shutdown_timeout(Duration::from_secs(2));
 }
 
+#[test]
+fn grpc_control_plane_works_inside_active_tokio_runtime_without_panic() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let fabric = SimRdmaFabric::new();
+        // Start, call open_segment / transfer / send_notify, and Drop GrpcControlPlane
+        // directly from inside an active Tokio async task.
+        let cp_a = GrpcControlPlane::start("127.0.0.1:0").unwrap();
+        let cp_b = GrpcControlPlane::start("127.0.0.1:0").unwrap();
+        cp_a.register_peer_addr("async-b", cp_b.local_addr());
+
+        let topo = Topology::synthetic(1, 1, 100);
+        let backend_a = fabric.attach_node("async-a", &topo);
+        let backend_b = fabric.attach_node("async-b", &topo);
+
+        let node_a = TransferEngine::builder(
+            "async-a",
+            topo.clone(),
+            backend_a.memory_space(),
+            backend_a,
+            cp_a.clone(),
+        )
+        .build()
+        .unwrap();
+        let node_b = TransferEngine::builder(
+            "async-b",
+            topo,
+            backend_b.memory_space(),
+            backend_b,
+            cp_b.clone(),
+        )
+        .build()
+        .unwrap();
+
+        let src = node_a
+            .allocate_local_memory(4096, MemoryOptions::default())
+            .unwrap();
+        let dst = node_b
+            .allocate_local_memory(4096, MemoryOptions::default())
+            .unwrap();
+        node_a.write_local_buffer(src, 0, &[0x42; 4096]).unwrap();
+
+        let seg_b = node_a.open_segment("async-b").unwrap();
+        let batch = node_a.allocate_batch(1).unwrap();
+        node_a
+            .submit_transfer(
+                batch,
+                vec![TransferRequest {
+                    opcode: OpCode::Write,
+                    source_addr: src,
+                    target_id: seg_b,
+                    target_addr: dst,
+                    length: 4096,
+                }],
+            )
+            .unwrap();
+        let st = node_a.wait_batch(batch, Duration::from_secs(5)).unwrap();
+        assert_eq!(st.status, TransferStatus::Completed);
+        assert_eq!(node_b.read_local_buffer(dst, 0, 4096).unwrap(), vec![0x42; 4096]);
+
+        let notif = Notification {
+            name: "async-ping".into(),
+            msg: "ok".into(),
+        };
+        cp_a.send_notify(cp_b.local_addr(), notif.clone()).unwrap();
+        assert_eq!(node_b.receive_notifications().unwrap(), vec![notif]);
+
+        drop(node_a);
+        drop(node_b);
+        drop(cp_a);
+        drop(cp_b);
+    });
+}
+
 #[cfg(feature = "ibverbs")]
 #[test]
 fn ibv_dynamic_loader_smoke() {

@@ -152,8 +152,7 @@ impl GrpcControlPlane {
             Arc::new(RwLock::new(None));
         let notify_handler: Arc<RwLock<Option<NotifyHandler>>> = Arc::new(RwLock::new(None));
 
-        let listener = handle
-            .block_on(TcpListener::bind(bind_addr))
+        let listener = run_blocking_on(&handle, TcpListener::bind(bind_addr))
             .map_err(|e| MagnumError::Io(format!("failed to bind gRPC listener {bind_addr}: {e}")))?;
         let local_addr = listener
             .local_addr()
@@ -213,13 +212,26 @@ impl GrpcControlPlane {
             .timeout(Duration::from_secs(15));
 
         let ch = self
-            .handle
-            .block_on(endpoint.connect())
+            .run_blocking(endpoint.connect())
             .map_err(|e| MagnumError::ControlPlane(format!("gRPC connect {uri} failed: {e}")))?;
 
         let mut map = self.channels.write().unwrap();
         let entry = map.entry(uri).or_insert_with(|| ch.clone());
         Ok(entry.clone())
+    }
+
+    fn run_blocking<F: std::future::Future>(&self, fut: F) -> F::Output {
+        run_blocking_on(&self.handle, fut)
+    }
+}
+
+/// Safely execute a future synchronously on `handle`, using `block_in_place`
+/// when called from inside an active Tokio runtime thread so it never panics.
+fn run_blocking_on<F: std::future::Future>(handle: &Handle, fut: F) -> F::Output {
+    if Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        handle.block_on(fut)
     }
 }
 
@@ -229,7 +241,15 @@ impl Drop for GrpcControlPlane {
             let _ = tx.send(());
         }
         if let Some(rt) = self.owned_runtime.take() {
-            rt.shutdown_timeout(Duration::from_secs(2));
+            if Handle::try_current().is_ok() {
+                // Dropping a Tokio Runtime from inside a Tokio worker thread panics;
+                // offload shutdown to a plain OS thread.
+                std::thread::spawn(move || {
+                    rt.shutdown_timeout(Duration::from_secs(2));
+                });
+            } else {
+                rt.shutdown_timeout(Duration::from_secs(2));
+            }
         }
     }
 }
@@ -249,8 +269,7 @@ impl ControlPlane for GrpcControlPlane {
         let ch = self.channel_for(&peer_addr)?;
         let mut client = pb::control_service_client::ControlServiceClient::new(ch);
         let resp = self
-            .handle
-            .block_on(client.get_segment_desc(pb::GetSegmentDescRequest {}))
+            .run_blocking(client.get_segment_desc(pb::GetSegmentDescRequest {}))
             .map_err(status_to_magnum_err)?;
         Ok(SegmentDesc::from(resp.into_inner()))
     }
@@ -267,8 +286,7 @@ impl ControlPlane for GrpcControlPlane {
         let ch = self.channel_for(peer_rpc_addr)?;
         let mut client = pb::control_service_client::ControlServiceClient::new(ch);
         let resp = self
-            .handle
-            .block_on(client.bootstrap_rdma(pb::BootstrapDescMsg::from(req)))
+            .run_blocking(client.bootstrap_rdma(pb::BootstrapDescMsg::from(req)))
             .map_err(status_to_magnum_err)?;
         Ok(BootstrapDesc::from(resp.into_inner()))
     }
@@ -276,8 +294,7 @@ impl ControlPlane for GrpcControlPlane {
     fn send_notify(&self, peer_rpc_addr: &str, notif: Notification) -> Result<()> {
         let ch = self.channel_for(peer_rpc_addr)?;
         let mut client = pb::control_service_client::ControlServiceClient::new(ch);
-        self.handle
-            .block_on(client.send_notify(pb::NotificationMsg::from(notif)))
+        self.run_blocking(client.send_notify(pb::NotificationMsg::from(notif)))
             .map_err(status_to_magnum_err)?;
         Ok(())
     }

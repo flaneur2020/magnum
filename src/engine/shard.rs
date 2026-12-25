@@ -30,17 +30,77 @@ pub(crate) const MAX_SHARDS: usize = 4096;
 pub(crate) const PASSIVE_EP_BASE: u64 = 1u64 << 62;
 
 #[inline]
-pub(crate) fn encode_sharded_id(shard_id: usize, local_id: u64) -> u64 {
+fn encode_sharded_raw(shard_id: usize, local_id: u64) -> u64 {
     debug_assert!(shard_id < MAX_SHARDS);
     debug_assert!(local_id <= LOCAL_ID_MASK);
     ((shard_id as u64) << SHARD_SHIFT) | (local_id & LOCAL_ID_MASK)
 }
 
 #[inline]
-pub(crate) fn decode_sharded_id(global_id: u64) -> (usize, u64) {
+fn decode_sharded_raw(global_id: u64) -> (usize, u64) {
     let shard_id = ((global_id >> SHARD_SHIFT) & 0x0fff) as usize;
     let local_id = global_id & LOCAL_ID_MASK;
     (shard_id, local_id)
+}
+
+/// Compile-time distinct shard-local batch ID (cannot be confused with an external sharded [`BatchId`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalBatchId(BatchId);
+
+impl LocalBatchId {
+    #[inline]
+    pub fn decode(global: BatchId) -> (usize, Self) {
+        let (shard_id, raw) = decode_sharded_raw(global.0);
+        (shard_id, Self(BatchId(raw)))
+    }
+
+    #[inline]
+    fn encode(self, shard_id: usize) -> BatchId {
+        BatchId(encode_sharded_raw(shard_id, self.0 .0))
+    }
+
+    #[inline]
+    fn raw(self) -> BatchId {
+        self.0
+    }
+}
+
+/// Compile-time distinct shard-local endpoint ID (must be encoded before crossing into [`RdmaBackend`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalEndpointId(EndpointId);
+
+impl LocalEndpointId {
+    #[inline]
+    fn to_backend(self, shard_id: usize) -> EndpointId {
+        EndpointId(encode_sharded_raw(shard_id, self.0 .0))
+    }
+
+    #[inline]
+    fn raw(self) -> EndpointId {
+        self.0
+    }
+}
+
+/// Compile-time distinct shard-local slice ID (must be encoded/decoded at the [`RdmaBackend`] boundary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalSliceId(SliceId);
+
+impl LocalSliceId {
+    #[inline]
+    fn to_backend(self, shard_id: usize) -> SliceId {
+        SliceId(encode_sharded_raw(shard_id, self.0 .0))
+    }
+
+    #[inline]
+    fn from_backend(global: SliceId) -> (usize, Self) {
+        let (shard_id, raw) = decode_sharded_raw(global.0);
+        (shard_id, Self(SliceId(raw)))
+    }
+
+    #[inline]
+    fn raw(self) -> SliceId {
+        self.0
+    }
 }
 
 /// Immutable runtime dependencies shared across all shards.
@@ -72,7 +132,7 @@ struct StagedReadCopy {
     length: u64,
 }
 
-type HandshakeResult = (EndpointId, Result<()>);
+type HandshakeResult = (LocalEndpointId, Result<()>);
 
 struct ShardState {
     machine: ProtocolMachine,
@@ -155,18 +215,19 @@ impl EngineShard {
     pub fn allocate_batch(&self, max_size: usize) -> Result<BatchId> {
         let mut st = self.state.lock().unwrap();
         let outcome = Self::apply_action(&mut st, EngineAction::AllocateBatch { max_size })?;
-        let local_batch = outcome.created_batch.ok_or_else(|| {
-            MagnumError::InvalidState("AllocateBatch did not return BatchId".into())
-        })?;
-        Ok(BatchId(encode_sharded_id(self.shard_id, local_batch.0)))
+        let local_batch = outcome
+            .created_batch
+            .map(LocalBatchId)
+            .ok_or_else(|| MagnumError::InvalidState("AllocateBatch did not return BatchId".into()))?;
+        Ok(local_batch.encode(self.shard_id))
     }
 
-    pub fn free_batch(&self, local_batch: BatchId) -> Result<()> {
+    pub fn free_batch(&self, local_batch: LocalBatchId) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         let _ = Self::apply_action(
             &mut st,
             EngineAction::FreeBatch {
-                batch_id: local_batch,
+                batch_id: local_batch.raw(),
             },
         )?;
         Ok(())
@@ -175,7 +236,7 @@ impl EngineShard {
     pub fn submit_transfer(
         &self,
         ctx: &Arc<ShardContext>,
-        local_batch: BatchId,
+        local_batch: LocalBatchId,
         requests: Vec<TransferRequest>,
         notification: Option<(SegmentId, Notification)>,
         staged_read_ranges: &[StagedReadRange],
@@ -186,7 +247,7 @@ impl EngineShard {
             let outcome = Self::apply_action(
                 &mut st,
                 EngineAction::SubmitTransfer {
-                    batch_id: local_batch,
+                    batch_id: local_batch.raw(),
                     requests,
                     notification,
                     now_ns,
@@ -200,14 +261,14 @@ impl EngineShard {
         self.execute_effects(ctx, outcome.effects)
     }
 
-    pub fn task_status(&self, local_batch: BatchId, task_idx: usize) -> Result<TaskStatus> {
+    pub fn task_status(&self, local_batch: LocalBatchId, task_idx: usize) -> Result<TaskStatus> {
         let st = self.state.lock().unwrap();
-        st.machine.task_status(local_batch, task_idx)
+        st.machine.task_status(local_batch.raw(), task_idx)
     }
 
-    pub fn overall_status(&self, local_batch: BatchId) -> Result<TaskStatus> {
+    pub fn overall_status(&self, local_batch: LocalBatchId) -> Result<TaskStatus> {
         let st = self.state.lock().unwrap();
-        st.machine.overall_status(local_batch)
+        st.machine.overall_status(local_batch.raw())
     }
 
     /// Execute one non-blocking, fault-resilient progress iteration on this shard.
@@ -312,9 +373,11 @@ impl EngineShard {
         let did_work = !finished.is_empty();
         for (local_ep_id, res) in finished {
             let action = match res {
-                Ok(()) => EngineAction::EndpointConnected { ep_id: local_ep_id },
+                Ok(()) => EngineAction::EndpointConnected {
+                    ep_id: local_ep_id.raw(),
+                },
                 Err(_) => EngineAction::EndpointConnectFailed {
-                    ep_id: local_ep_id,
+                    ep_id: local_ep_id.raw(),
                     now_ns,
                 },
             };
@@ -382,8 +445,8 @@ impl EngineShard {
         let did_work = !completions.is_empty();
 
         for wc in completions {
-            let (_, local_slice_raw) = decode_sharded_id(wc.slice_id.0);
-            let local_slice_id = SliceId(local_slice_raw);
+            let (_, local_slice) = LocalSliceId::from_backend(wc.slice_id);
+            let local_slice_id = local_slice.raw();
 
             // For staged GPU Reads, perform the H2D copy strictly BEFORE transitioning
             // the slice to Completed. If H2D fails, convert to CompleteSliceErr so the
@@ -566,7 +629,7 @@ impl EngineShard {
         }
         let polled = ctx.backend.poll_cq(None, 64)?;
         for wc in polled {
-            let (owner_shard, _) = decode_sharded_id(wc.slice_id.0);
+            let (owner_shard, _) = LocalSliceId::from_backend(wc.slice_id);
             if owner_shard == self.shard_id {
                 own.push(wc);
             } else if let Some(target) = all_shards.get(owner_shard) {
@@ -616,7 +679,7 @@ impl EngineShard {
         for effect in effects {
             match effect {
                 EngineEffect::InitiateHandshake { ep_id, path } => {
-                    self.spawn_handshake(ctx, ep_id, path);
+                    self.spawn_handshake(ctx, LocalEndpointId(ep_id), path);
                 }
 
                 EngineEffect::PostRdmaWr {
@@ -659,8 +722,8 @@ impl EngineShard {
 
                     ctx.backend.post_rdma(RdmaWr {
                         shard_id,
-                        slice_id: SliceId(encode_sharded_id(shard_id, slice_id.0)),
-                        ep_id: EndpointId(encode_sharded_id(shard_id, ep_id.0)),
+                        slice_id: LocalSliceId(slice_id).to_backend(shard_id),
+                        ep_id: LocalEndpointId(ep_id).to_backend(shard_id),
                         qp_index,
                         opcode,
                         local_nic: path.local_nic,
@@ -675,13 +738,13 @@ impl EngineShard {
                 }
 
                 EngineEffect::ResetEndpointQps { ep_id } => {
-                    let backend_ep_id = EndpointId(encode_sharded_id(shard_id, ep_id.0));
-                    ctx.backend.reset_endpoint_qps(backend_ep_id)?;
+                    ctx.backend
+                        .reset_endpoint_qps(LocalEndpointId(ep_id).to_backend(shard_id))?;
                 }
 
                 EngineEffect::DestroyEndpoint { ep_id } => {
-                    let backend_ep_id = EndpointId(encode_sharded_id(shard_id, ep_id.0));
-                    ctx.backend.destroy_endpoint_qps(backend_ep_id)?;
+                    ctx.backend
+                        .destroy_endpoint_qps(LocalEndpointId(ep_id).to_backend(shard_id))?;
                 }
 
                 EngineEffect::SendNotification {
@@ -697,8 +760,13 @@ impl EngineShard {
         Ok(())
     }
 
-    fn spawn_handshake(&self, ctx: &Arc<ShardContext>, local_ep_id: EndpointId, path: PostPath) {
-        let backend_ep_id = EndpointId(encode_sharded_id(self.shard_id, local_ep_id.0));
+    fn spawn_handshake(
+        &self,
+        ctx: &Arc<ShardContext>,
+        local_ep_id: LocalEndpointId,
+        path: PostPath,
+    ) {
+        let backend_ep_id = local_ep_id.to_backend(self.shard_id);
         let tx = self.handshake_tx.clone();
         let driver = Arc::clone(&ctx.handshake_driver);
         let ctx = Arc::clone(ctx);

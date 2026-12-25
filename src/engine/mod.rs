@@ -15,7 +15,7 @@ use crate::backend::{GdrRegistrationKind, RdmaBackend};
 use crate::control::ControlPlane;
 use crate::engine::memory_registry::MemoryRegistry;
 use crate::engine::shard::{
-    decode_sharded_id, EngineShard, ShardContext, MAX_SHARDS, PASSIVE_EP_BASE,
+    EngineShard, LocalBatchId, ShardContext, MAX_SHARDS, PASSIVE_EP_BASE,
 };
 use crate::error::{InvariantViolation, MagnumError, Result};
 use crate::memory::MemorySpace;
@@ -254,20 +254,20 @@ impl TransferEngine {
 
     /// Return the owning shard index for a [`BatchId`].
     pub fn shard_of_batch(&self, batch_id: BatchId) -> Result<usize> {
-        let (shard_id, _) = decode_sharded_id(batch_id.0);
+        let (shard_id, _) = LocalBatchId::decode(batch_id);
         if shard_id >= self.shards.len() {
             return Err(MagnumError::NotFound(format!("batch {batch_id:?}")));
         }
         Ok(shard_id)
     }
 
-    fn resolve_batch(&self, batch_id: BatchId) -> Result<(&Arc<EngineShard>, BatchId)> {
-        let (shard_id, local_id) = decode_sharded_id(batch_id.0);
+    fn resolve_batch(&self, batch_id: BatchId) -> Result<(&Arc<EngineShard>, LocalBatchId)> {
+        let (shard_id, local_batch) = LocalBatchId::decode(batch_id);
         let shard = self
             .shards
             .get(shard_id)
             .ok_or_else(|| MagnumError::NotFound(format!("batch {batch_id:?}")))?;
-        Ok((shard, BatchId(local_id)))
+        Ok((shard, local_batch))
     }
 
     /// Spawn one dedicated background worker thread per shard for parallel progress.
