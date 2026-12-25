@@ -23,6 +23,7 @@
 
 pub mod backend;
 pub mod control;
+#[cfg(feature = "dst")]
 pub mod dst;
 #[cfg(any(feature = "ibverbs", feature = "cuda"))]
 mod dynlib;

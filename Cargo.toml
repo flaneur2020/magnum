@@ -7,6 +7,8 @@ license = "Apache-2.0"
 
 [features]
 default = []
+# Enable the deterministic simulation testing (DST) framework (`magnum::dst`)
+dst = []
 # Enable dynamic libibverbs.so.1 loading via dlopen/dlsym (including ibv_reg_dmabuf_mr for GDR)
 ibverbs = ["dep:libc"]
 # Enable dynamic libcuda.so.1 loading via dlopen/dlsym (GPU VRAM + DMA-BUF export for GDR)
@@ -26,4 +28,5 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tonic-build = "0.13"
 
 [dev-dependencies]
+magnum = { path = ".", features = ["dst"] }
 tempfile = "3"

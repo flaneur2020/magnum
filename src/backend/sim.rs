@@ -251,13 +251,12 @@ impl SimRdmaBackend {
 
     /// Number of currently live initiator QP endpoints (excluding passive responder QPs).
     pub fn live_initiator_endpoint_count(&self) -> usize {
-        const PASSIVE_EP_BASE: u64 = 1u64 << 62;
         self.state
             .endpoints
             .lock()
             .unwrap()
             .keys()
-            .filter(|id| id.0 < PASSIVE_EP_BASE)
+            .filter(|id| id.0 < crate::engine::PASSIVE_EP_BASE)
             .count()
     }
 

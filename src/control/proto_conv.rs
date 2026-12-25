@@ -202,7 +202,7 @@ impl From<pb::SegmentDescMsg> for SegmentDesc {
     fn from(msg: pb::SegmentDescMsg) -> Self {
         let mem = msg.memory.unwrap_or_default();
         let topology = mem.topology.map(Topology::from).unwrap_or_default();
-        let buffers = mem
+        let mut buffers: Vec<BufferDesc> = mem
             .buffers
             .into_iter()
             .map(|b| BufferDesc {
@@ -227,6 +227,7 @@ impl From<pb::SegmentDescMsg> for SegmentDesc {
                 gdr_registered: b.gdr_registered,
             })
             .collect();
+        buffers.sort_by_key(|b| b.addr);
         let devices = mem
             .devices
             .into_iter()

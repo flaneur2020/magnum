@@ -102,6 +102,9 @@ pub struct StepOutcome {
     pub created_endpoint: Option<EndpointId>,
     /// Slices newly created by `SubmitTransfer`, in request order.
     pub created_slices: Vec<SliceId>,
+    /// `(source_addr, length)` if this transition moved a slice from non-terminal to terminal.
+    /// Guarantees callers (e.g., buffer pinning) never double-unpin on idempotent stale WCs.
+    pub terminated_slice: Option<(u64, u64)>,
     /// For `ScheduleSlice`: `true` if posted, `false` on QP backpressure.
     pub scheduled: bool,
 }

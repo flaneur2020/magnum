@@ -2,6 +2,9 @@ mod memory_registry;
 mod shard;
 mod worker;
 
+#[cfg(feature = "dst")]
+pub(crate) use shard::encode_shard_slice_id;
+pub(crate) use shard::PASSIVE_EP_BASE;
 pub use memory_registry::LocalBufferInfo;
 pub use worker::{
     HandshakeDriver, QueuedHandshakeDriver, ShardedWorkerGuard, ThreadedHandshakeDriver,
@@ -16,7 +19,7 @@ use crate::backend::RdmaBackend;
 use crate::control::ControlPlane;
 use crate::engine::memory_registry::MemoryRegistry;
 use crate::engine::shard::{
-    adapt_backend_for_shards, EngineShard, LocalBatchId, ShardContext, MAX_SHARDS, PASSIVE_EP_BASE,
+    adapt_backend_for_shards, EngineShard, LocalBatchId, ShardContext, MAX_SHARDS,
 };
 use crate::error::{InvariantViolation, MagnumError, Result};
 use crate::memory::MemorySpace;

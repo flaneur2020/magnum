@@ -39,6 +39,12 @@ fn encode_sharded_raw(shard_id: usize, local_id: u64) -> u64 {
     ((shard_id as u64) << SHARD_SHIFT) | (local_id & LOCAL_ID_MASK)
 }
 
+#[cfg(feature = "dst")]
+#[inline]
+pub(crate) fn encode_shard_slice_id(shard_id: usize, local_slice_id: u64) -> SliceId {
+    SliceId(encode_sharded_raw(shard_id, local_slice_id))
+}
+
 #[inline]
 fn decode_sharded_raw(global_id: u64) -> (usize, u64) {
     let shard_id = ((global_id >> SHARD_SHIFT) & 0x0fff) as usize;
@@ -464,24 +470,15 @@ impl EngineShard {
         };
         let did_work = !timed_out.is_empty();
         for slice_id in timed_out {
-            let (outcome, terminal_slice) = {
+            let outcome = {
                 let mut st = self.state.lock().unwrap();
-                let res =
-                    Self::apply_action(&mut st, EngineAction::TimeoutSlice { slice_id, now_ns });
-                let term = st
-                    .machine
-                    .state()
-                    .slices
-                    .get(&slice_id)
-                    .filter(|s| s.state.is_terminal())
-                    .map(|s| (s.source_addr, s.length));
-                (res, term)
+                Self::apply_action(&mut st, EngineAction::TimeoutSlice { slice_id, now_ns })
             };
-            if let Some((src_addr, len)) = terminal_slice {
-                self.ctx.registry.unpin_slice(src_addr, len);
-            }
             match outcome {
                 Ok(out) => {
+                    if let Some((src_addr, len)) = out.terminated_slice {
+                        self.ctx.registry.unpin_slice(src_addr, len);
+                    }
                     if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
                     }
@@ -558,26 +555,15 @@ impl EngineShard {
                 }
             };
 
-            let (outcome, terminal_slice) = {
+            let outcome = {
                 let mut st = self.state.lock().unwrap();
-                let res = Self::apply_action(&mut st, action);
-                let term = if res.is_ok() {
-                    st.machine
-                        .state()
-                        .slices
-                        .get(&local_slice_id)
-                        .filter(|s| s.state.is_terminal())
-                        .map(|s| (s.source_addr, s.length))
-                } else {
-                    None
-                };
-                (res, term)
+                Self::apply_action(&mut st, action)
             };
-            if let Some((src_addr, len)) = terminal_slice {
-                self.ctx.registry.unpin_slice(src_addr, len);
-            }
             match outcome {
                 Ok(out) => {
+                    if let Some((src_addr, len)) = out.terminated_slice {
+                        self.ctx.registry.unpin_slice(src_addr, len);
+                    }
                     if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
                     }

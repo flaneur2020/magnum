@@ -452,3 +452,125 @@ fn dst_asymmetric_control_partition_and_node_restart_recovery() {
         node_a.active_endpoint_count()
     );
 }
+
+#[test]
+fn dst_stale_duplicate_wc_never_double_unpins_active_buffer() {
+    use magnum::backend::sim::SimRdmaFabric;
+    use magnum::backend::{RdmaWorkCompletion, WcStatus};
+    use magnum::control::InMemoryControlFabric;
+    use magnum::engine::QueuedHandshakeDriver;
+    use magnum::topology::Topology;
+    use magnum::{
+        MagnumError, MemoryOptions, OpCode, RdmaParams, SliceId, TransferEngine, TransferRequest,
+        TransferStatus, VirtualClock,
+    };
+    use std::sync::Arc;
+
+    let fabric = SimRdmaFabric::new();
+    let cp_fabric = InMemoryControlFabric::new();
+    let clock = Arc::new(VirtualClock::new(1_000));
+    let topo = Topology::synthetic(2, 1, 100);
+
+    let backend_a = fabric.attach_node("dup-a", &topo);
+    let backend_b = fabric.attach_node("dup-b", &topo);
+    backend_a.configure_faults(|f| f.defer_completions = true);
+
+    let hs_a = QueuedHandshakeDriver::new();
+    let hs_b = QueuedHandshakeDriver::new();
+
+    let mut params = RdmaParams::default();
+    params.workers.num_workers = 1;
+    params.workers.block_size = 4096;
+
+    let node_a = TransferEngine::builder(
+        "dup-a",
+        topo.clone(),
+        backend_a.memory_space(),
+        backend_a.clone(),
+        cp_fabric.attach_node("sim://dup-a:9000"),
+    )
+    .params(params.clone())
+    .clock(clock.clone())
+    .handshake_driver(hs_a.clone())
+    .build()
+    .unwrap();
+
+    let node_b = TransferEngine::builder(
+        "dup-b",
+        topo,
+        backend_b.memory_space(),
+        backend_b.clone(),
+        cp_fabric.attach_node("sim://dup-b:9000"),
+    )
+    .params(params)
+    .clock(clock)
+    .handshake_driver(hs_b)
+    .build()
+    .unwrap();
+
+    let src = node_a
+        .allocate_local_memory(8192, MemoryOptions::default())
+        .unwrap();
+    let dst = node_b
+        .allocate_local_memory(8192, MemoryOptions::default())
+        .unwrap();
+    node_a.write_local_buffer(src, 0, &[0x55; 8192]).unwrap();
+
+    let seg_b = node_a.open_segment("dup-b").unwrap();
+    let batch = node_a.allocate_batch(1).unwrap();
+    // 2 slices on the same `src` buffer (`active_pins == 2`)
+    node_a
+        .submit_transfer(
+            batch,
+            vec![TransferRequest {
+                opcode: OpCode::Write,
+                source_addr: src,
+                target_id: seg_b,
+                target_addr: dst,
+                length: 8192,
+            }],
+        )
+        .unwrap();
+
+    // Drive handshakes across both NICs & post both slices
+    for _ in 0..3 {
+        node_a.poll_once().unwrap();
+        hs_a.drain_all();
+    }
+    node_a.poll_once().unwrap();
+    assert_eq!(backend_a.pending_wr_count(), 2);
+
+    // Complete slice 1 (leaves slice 2 still Inflight -> `active_pins` must be 1)
+    backend_a.deliver_deferred_wr(0, None).unwrap();
+    node_a.poll_once().unwrap();
+
+    // Replay 3 stale duplicate `WcStatus::Success` completions for slice 1 (shard 0, local_id 1)
+    for _ in 0..3 {
+        backend_a.inject_spurious_wc(
+            0,
+            RdmaWorkCompletion {
+                slice_id: SliceId(1),
+                status: WcStatus::Success,
+            },
+        );
+    }
+    node_a.poll_once().unwrap();
+
+    // `src` MUST still be pinned because slice 2 is still Inflight!
+    let free_res = node_a.free_local_memory(src);
+    assert!(
+        matches!(free_res, Err(MagnumError::Busy(_))),
+        "stale duplicate WC double-unpinned active buffer! got {free_res:?}"
+    );
+
+    // Complete slice 2 -> batch finishes -> `src` can now be freed cleanly
+    backend_a.deliver_deferred_wr(0, None).unwrap();
+    node_a.poll_once().unwrap();
+    assert_eq!(
+        node_a.get_overall_status(batch).unwrap().status,
+        TransferStatus::Completed
+    );
+    node_a.free_batch(batch).unwrap();
+    node_a.free_local_memory(src).unwrap();
+    assert_eq!(backend_a.live_mr_count(), 0);
+}

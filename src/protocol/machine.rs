@@ -23,6 +23,14 @@ pub struct ProtocolMachine {
     state: EngineState,
 }
 
+/// Policy controlling whether releasing an inflight slice resets its endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointResetPolicy {
+    None,
+    IfReady,
+    UnlessReset,
+}
+
 impl ProtocolMachine {
     pub fn new(config: ProtocolConfig) -> Self {
         Self {
@@ -543,7 +551,7 @@ impl ProtocolMachine {
     fn release_inflight_slice(
         &mut self,
         slice_id: SliceId,
-        reset_only_if_ready: Option<bool>,
+        reset_policy: EndpointResetPolicy,
         record_latency: bool,
         effects: &mut Vec<EngineEffect>,
     ) -> Result<Option<(TaskId, u64, PostPath)>> {
@@ -568,10 +576,10 @@ impl ProtocolMachine {
                 .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
             ep.qp_wr_depth[qp_index] -= 1;
             ep.inflight_count -= 1;
-            let needs_reset = match reset_only_if_ready {
-                None => false,
-                Some(true) => ep.status == EndpointStatus::Ready,
-                Some(false) => ep.status != EndpointStatus::Reset,
+            let needs_reset = match reset_policy {
+                EndpointResetPolicy::None => false,
+                EndpointResetPolicy::IfReady => ep.status == EndpointStatus::Ready,
+                EndpointResetPolicy::UnlessReset => ep.status != EndpointStatus::Reset,
             };
             if needs_reset {
                 ep.status = EndpointStatus::Reset;
@@ -597,12 +605,18 @@ impl ProtocolMachine {
         out: &mut StepOutcome,
     ) -> Result<()> {
         self.advance_clock(now_ns);
-        let Some((task_id, length, _)) =
-            self.release_inflight_slice(slice_id, None, true, &mut out.effects)?
+        let Some((task_id, length, _)) = self.release_inflight_slice(
+            slice_id,
+            EndpointResetPolicy::None,
+            true,
+            &mut out.effects,
+        )?
         else {
             return Ok(());
         };
-        self.state.slices.get_mut(&slice_id).unwrap().state = SliceState::Completed;
+        let slice_mut = self.state.slices.get_mut(&slice_id).unwrap();
+        slice_mut.state = SliceState::Completed;
+        out.terminated_slice = Some((slice_mut.source_addr, slice_mut.length));
         self.resolve_slice_in_task(
             task_id,
             TransferStatus::Completed,
@@ -620,8 +634,12 @@ impl ProtocolMachine {
         out: &mut StepOutcome,
     ) -> Result<()> {
         self.advance_clock(now_ns);
-        let Some((task_id, _, path)) =
-            self.release_inflight_slice(slice_id, Some(true), false, &mut out.effects)?
+        let Some((task_id, _, path)) = self.release_inflight_slice(
+            slice_id,
+            EndpointResetPolicy::IfReady,
+            false,
+            &mut out.effects,
+        )?
         else {
             return Ok(());
         };
@@ -638,6 +656,7 @@ impl ProtocolMachine {
         slice_mut.retry_count += 1;
         if slice_mut.retry_count >= max_retry {
             slice_mut.state = SliceState::Failed;
+            out.terminated_slice = Some((slice_mut.source_addr, slice_mut.length));
             self.resolve_slice_in_task(task_id, TransferStatus::Failed, 0, &mut out.effects);
         } else {
             slice_mut.state = SliceState::Queued;
@@ -671,8 +690,12 @@ impl ProtocolMachine {
             }
         }
 
-        let Some((task_id, _, path)) =
-            self.release_inflight_slice(slice_id, Some(false), false, &mut out.effects)?
+        let Some((task_id, _, path)) = self.release_inflight_slice(
+            slice_id,
+            EndpointResetPolicy::UnlessReset,
+            false,
+            &mut out.effects,
+        )?
         else {
             return Ok(());
         };
@@ -682,7 +705,9 @@ impl ProtocolMachine {
             .rails_for_mut(path.remote_segment)
             .mark_failed(path.local_nic, path.remote_nic, now);
 
-        self.state.slices.get_mut(&slice_id).unwrap().state = SliceState::Timeout;
+        let slice_mut = self.state.slices.get_mut(&slice_id).unwrap();
+        slice_mut.state = SliceState::Timeout;
+        out.terminated_slice = Some((slice_mut.source_addr, slice_mut.length));
         self.resolve_slice_in_task(task_id, TransferStatus::Timeout, 0, &mut out.effects);
         Ok(())
     }
@@ -701,6 +726,7 @@ impl ProtocolMachine {
         }
         let task_id = slice.task_id;
         slice.state = SliceState::Canceled;
+        out.terminated_slice = Some((slice.source_addr, slice.length));
         self.state.queued_slices.remove(&slice_id);
         self.resolve_slice_in_task(task_id, TransferStatus::Canceled, 0, &mut out.effects);
         Ok(())

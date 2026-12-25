@@ -25,7 +25,7 @@ use crate::memory::{MemorySpace, SimMemorySpace};
 use crate::protocol::itf::ItfTrace;
 use crate::topology::Topology;
 use crate::types::{
-    BatchId, GdrMode, MemoryOptions, NicId, Notification, OpCode, RdmaParams, SegmentId, SliceId,
+    BatchId, GdrMode, MemoryOptions, NicId, Notification, OpCode, RdmaParams, SegmentId,
     TransferRequest, TransferStatus, VirtualClock,
 };
 
@@ -410,7 +410,7 @@ impl SimWorld {
             if self.rng.gen_percent(15) && summary.wqes_delivered > 0 {
                 let n = self.rng.gen_range(self.nodes.len());
                 let shard_id = self.rng.gen_range(self.nodes[n].engine.num_shards());
-                let bogus_slice = SliceId(((shard_id as u64) << 48) | 0x00FF_FFFF);
+                let bogus_slice = crate::engine::encode_shard_slice_id(shard_id, 0x00FF_FFFF);
                 let status = if self.rng.gen_percent(50) {
                     WcStatus::Success
                 } else {

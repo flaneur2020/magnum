@@ -177,26 +177,28 @@ impl CudaMemorySpace {
     }
 
     fn set_device_ctx(&self, device_id: usize) -> Result<()> {
-        let mut ctxs = self.contexts.lock().unwrap();
-        let ctx_ptr = if let Some((_, raw)) = ctxs.get(&device_id) {
-            raw.0
-        } else {
-            let mut dev: CuDevice = 0;
-            let rc = unsafe { (self.loader.cu_device_get)(&mut dev, device_id as c_int) };
-            if rc != CUDA_SUCCESS {
-                return Err(MagnumError::NotFound(format!(
-                    "CUDA device {device_id} not found (rc={rc})"
-                )));
+        let ctx_ptr = {
+            let mut ctxs = self.contexts.lock().unwrap();
+            if let Some((_, raw)) = ctxs.get(&device_id) {
+                raw.0
+            } else {
+                let mut dev: CuDevice = 0;
+                let rc = unsafe { (self.loader.cu_device_get)(&mut dev, device_id as c_int) };
+                if rc != CUDA_SUCCESS {
+                    return Err(MagnumError::NotFound(format!(
+                        "CUDA device {device_id} not found (rc={rc})"
+                    )));
+                }
+                let mut ctx: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe { (self.loader.cu_device_primary_ctx_retain)(&mut ctx, dev) };
+                if rc != CUDA_SUCCESS {
+                    return Err(MagnumError::Transport(format!(
+                        "cuDevicePrimaryCtxRetain({device_id}) failed: {rc}"
+                    )));
+                }
+                ctxs.insert(device_id, (dev, RawCtx(ctx)));
+                ctx
             }
-            let mut ctx: *mut c_void = std::ptr::null_mut();
-            let rc = unsafe { (self.loader.cu_device_primary_ctx_retain)(&mut ctx, dev) };
-            if rc != CUDA_SUCCESS {
-                return Err(MagnumError::Transport(format!(
-                    "cuDevicePrimaryCtxRetain({device_id}) failed: {rc}"
-                )));
-            }
-            ctxs.insert(device_id, (dev, RawCtx(ctx)));
-            ctx
         };
         let rc = unsafe { (self.loader.cu_ctx_set_current)(ctx_ptr) };
         if rc != CUDA_SUCCESS {
