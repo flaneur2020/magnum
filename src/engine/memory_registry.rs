@@ -3,14 +3,23 @@ use std::sync::{Arc, Mutex};
 
 use crate::backend::{GdrRegistrationKind, MemoryRegSpec, RdmaBackend, RegisteredMr};
 use crate::control::ControlPlane;
-use crate::engine::shard::StagedReadRange;
 use crate::error::{MagnumError, Result};
 use crate::memory::{find_containing_entry, MemorySpace};
 use crate::segment::{BufferDesc, SegmentManager};
 use crate::topology::{location_mem_type, MemType, Topology};
-use crate::types::{
-    GdrMode, MemoryOptions, MrHandle, OpCode, TransferRequest, TransportType,
-};
+use crate::types::{GdrMode, MemoryOptions, MrHandle, OpCode, TransferRequest, TransportType};
+
+/// Diagnostic snapshot of how a local buffer is registered with the RDMA HCA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBufferInfo {
+    pub addr: u64,
+    pub length: u64,
+    pub gdr_kind: GdrRegistrationKind,
+    /// Companion host bounce-buffer address when a GPU buffer fell back to host staging.
+    pub staging_addr: Option<u64>,
+    /// NUMA-local host location string (e.g. `"cpu:1"`) of the companion staging buffer.
+    pub staging_location: Option<String>,
+}
 
 struct RegisteredBufferMeta {
     handle: MrHandle,
@@ -21,12 +30,16 @@ struct RegisteredBufferMeta {
     staging_addr: Option<u64>,
     /// NUMA-local host location string (e.g. `"cpu:1"`) of the companion staging buffer.
     staging_location: Option<String>,
+    /// Serializes concurrent `unregister` calls on the same address across the HCA deregister call.
+    unregistering: bool,
 }
 
-/// Validated, staging-rewritten transfer requests ready for shard submission.
-pub(crate) struct PreparedTransfers {
-    pub requests: Vec<TransferRequest>,
-    pub staged_read_ranges: Vec<StagedReadRange>,
+#[derive(Default)]
+struct RegistryState {
+    /// Keyed by user `base_addr` for O(log N) non-overlapping range queries.
+    registered: BTreeMap<u64, RegisteredBufferMeta>,
+    /// Reverse index `staging_base -> (gpu_base, length)` for O(log N) staged-read H2D copies.
+    staging_to_gpu: BTreeMap<u64, (u64, u64)>,
 }
 
 /// RAII rollback guard for in-flight RDMA MR + optional host staging buffer registration.
@@ -95,8 +108,8 @@ fn has_overlapping_range(
 }
 
 /// Manages local host/GPU memory allocation, RDMA/GDR registration (DMA-BUF & PeerMem),
-/// NUMA-local host bounce-buffer staging, transfer request validation/rewriting, and
-/// local segment publication.
+/// NUMA-local host bounce-buffer staging, transfer request validation/rewriting,
+/// staged-read H2D completion, and local segment publication.
 pub(crate) struct MemoryRegistry {
     gdr_mode: GdrMode,
     topology: Topology,
@@ -104,8 +117,7 @@ pub(crate) struct MemoryRegistry {
     backend: Arc<dyn RdmaBackend>,
     control: Arc<dyn ControlPlane>,
     segments: Arc<SegmentManager>,
-    /// Keyed by `base_addr` for O(log N) non-overlapping range queries.
-    registered: Mutex<BTreeMap<u64, RegisteredBufferMeta>>,
+    state: Mutex<RegistryState>,
 }
 
 impl MemoryRegistry {
@@ -124,7 +136,7 @@ impl MemoryRegistry {
             backend,
             control,
             segments,
-            registered: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(RegistryState::default()),
         }
     }
 
@@ -137,36 +149,41 @@ impl MemoryRegistry {
         Ok(addr)
     }
 
-    /// Safely free local memory: only ignores `NotFound` from `unregister` (when the
-    /// address was never registered). Any HCA deregistration failure is propagated
-    /// without freeing backing memory so an in-use MR cannot suffer DMA use-after-free.
+    /// Safely free local memory:
+    /// - If the buffer was never registered (`NotFound`), frees backing memory directly.
+    /// - If HCA deregistration fails (or another unregister is in flight), propagates the
+    ///   error WITHOUT freeing backing memory so an in-use MR cannot suffer DMA use-after-free.
+    /// - Once HCA deregistration succeeds, always frees backing memory even if republishing
+    ///   the updated segment descriptor to the control plane returns an error.
     pub fn free(&self, addr: u64) -> Result<()> {
-        match self.unregister(addr) {
-            Ok(()) | Err(MagnumError::NotFound(_)) => self.memory.free(addr),
+        match self.unregister_hca_and_local(addr) {
+            Ok(()) => {
+                let free_res = self.memory.free(addr);
+                let pub_res = self
+                    .control
+                    .publish_segment((*self.segments.local()).clone());
+                free_res.and(pub_res)
+            }
+            Err(MagnumError::NotFound(_)) => self.memory.free(addr),
             Err(err) => Err(err),
         }
     }
 
-    pub fn gdr_kind(&self, addr: u64) -> Option<GdrRegistrationKind> {
-        self.registered
-            .lock()
-            .unwrap()
-            .get(&addr)
-            .map(|m| m.gdr_kind)
-    }
-
-    pub fn staging_location(&self, addr: u64) -> Option<String> {
-        self.registered
-            .lock()
-            .unwrap()
-            .get(&addr)
-            .and_then(|m| m.staging_location.clone())
+    pub fn buffer_info(&self, addr: u64) -> Option<LocalBufferInfo> {
+        let st = self.state.lock().unwrap();
+        st.registered.get(&addr).map(|m| LocalBufferInfo {
+            addr: m.addr,
+            length: m.length,
+            gdr_kind: m.gdr_kind,
+            staging_addr: m.staging_addr,
+            staging_location: m.staging_location.clone(),
+        })
     }
 
     pub fn register(&self, addr: u64, length: u64, options: MemoryOptions) -> Result<()> {
         {
-            let map = self.registered.lock().unwrap();
-            if has_overlapping_range(&map, addr, length) {
+            let st = self.state.lock().unwrap();
+            if has_overlapping_range(&st.registered, addr, length) {
                 return Err(MagnumError::InvalidState(format!(
                     "buffer range [{addr:#x}, {:#x}) overlaps an already-registered buffer",
                     addr.saturating_add(length)
@@ -213,24 +230,50 @@ impl MemoryRegistry {
         self.register_with_host_staging(addr, length, mem_type, options)
     }
 
-    /// Safely unregister a buffer: deregisters from the RDMA HCA *before* removing
-    /// local metadata so a transient verbs error never leaks the registration record.
+    /// Safely unregister a buffer: serializes concurrent unregisters on `addr` and
+    /// deregisters from the RDMA HCA *before* removing local metadata so a transient
+    /// verbs error never leaks the registration record.
     pub fn unregister(&self, addr: u64) -> Result<()> {
+        self.unregister_hca_and_local(addr)?;
+        self.control
+            .publish_segment((*self.segments.local()).clone())
+    }
+
+    fn unregister_hca_and_local(&self, addr: u64) -> Result<()> {
         let handle = {
-            let map = self.registered.lock().unwrap();
-            map.get(&addr)
-                .map(|m| m.handle)
-                .ok_or_else(|| MagnumError::NotFound(format!("registered buffer at {addr:#x}")))?
+            let mut st = self.state.lock().unwrap();
+            let meta = st
+                .registered
+                .get_mut(&addr)
+                .ok_or_else(|| MagnumError::NotFound(format!("registered buffer at {addr:#x}")))?;
+            if meta.unregistering {
+                return Err(MagnumError::Busy(format!(
+                    "unregister already in progress for buffer at {addr:#x}"
+                )));
+            }
+            meta.unregistering = true;
+            meta.handle
         };
 
-        self.backend.unregister_memory(handle)?;
+        if let Err(err) = self.backend.unregister_memory(handle) {
+            let mut st = self.state.lock().unwrap();
+            if let Some(meta) = st.registered.get_mut(&addr) {
+                meta.unregistering = false;
+            }
+            return Err(err);
+        }
 
-        let meta = self
-            .registered
-            .lock()
-            .unwrap()
-            .remove(&addr)
-            .ok_or_else(|| MagnumError::NotFound(format!("registered buffer at {addr:#x}")))?;
+        let meta = {
+            let mut st = self.state.lock().unwrap();
+            let meta = st
+                .registered
+                .remove(&addr)
+                .ok_or_else(|| MagnumError::NotFound(format!("registered buffer at {addr:#x}")))?;
+            if let Some(staging) = meta.staging_addr {
+                st.staging_to_gpu.remove(&staging);
+            }
+            meta
+        };
 
         self.segments.update_local(|desc| {
             desc.remove_buffer(meta.addr, meta.length);
@@ -241,20 +284,17 @@ impl MemoryRegistry {
         if let Some(staging) = meta.staging_addr {
             let _ = self.memory.free(staging);
         }
-        self.control
-            .publish_segment((*self.segments.local()).clone())
+        Ok(())
     }
 
     /// Validate local/remote buffer bounds and remote GDR capability, perform any
-    /// required D2H staging copies for Writes, and return rewritten transfer requests
-    /// paired with pending staged-Read ranges.
+    /// required D2H staging copies for Writes, and return staging-rewritten requests.
     pub fn prepare_transfer_requests(
         &self,
         requests: Vec<TransferRequest>,
-    ) -> Result<PreparedTransfers> {
+    ) -> Result<Vec<TransferRequest>> {
         let local_seg = self.segments.local();
         let mut effective = Vec::with_capacity(requests.len());
-        let mut staged_read_ranges = Vec::new();
 
         for mut req in requests {
             if req.length > 0 && local_seg.find_buffer(req.source_addr, req.length).is_none() {
@@ -281,19 +321,12 @@ impl MemoryRegistry {
 
             if req.length > 0 {
                 if let Some(staged_src) = self.staging_addr_for(req.source_addr, req.length) {
-                    let gpu_addr = req.source_addr;
-                    match req.opcode {
-                        OpCode::Write => {
-                            self.memory
-                                .copy_between(gpu_addr, staged_src, req.length as usize)?;
-                        }
-                        OpCode::Read => {
-                            staged_read_ranges.push(StagedReadRange {
-                                staging_base: staged_src,
-                                gpu_base: gpu_addr,
-                                length: req.length,
-                            });
-                        }
+                    if req.opcode == OpCode::Write {
+                        self.memory.copy_between(
+                            req.source_addr,
+                            staged_src,
+                            req.length as usize,
+                        )?;
                     }
                     req.source_addr = staged_src;
                 }
@@ -301,17 +334,37 @@ impl MemoryRegistry {
             effective.push(req);
         }
 
-        Ok(PreparedTransfers {
-            requests: effective,
-            staged_read_ranges,
-        })
+        Ok(effective)
+    }
+
+    /// Complete a host-staged RDMA Read slice by copying `[source_addr, source_addr + length)`
+    /// from the companion host bounce buffer into its destination GPU buffer (H2D).
+    ///
+    /// No-op for direct host or zero-copy GDR reads.
+    pub fn finish_read_slice(&self, source_addr: u64, length: u64) -> Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        let gpu_dst = {
+            let st = self.state.lock().unwrap();
+            if st.staging_to_gpu.is_empty() {
+                return Ok(());
+            }
+            find_containing_entry(&st.staging_to_gpu, source_addr, length, |&(_, len)| len)
+                .map(|(staging_base, &(gpu_base, _))| gpu_base + (source_addr - staging_base))
+        };
+        if let Some(gpu_addr) = gpu_dst {
+            self.memory
+                .copy_between(source_addr, gpu_addr, length as usize)?;
+        }
+        Ok(())
     }
 
     /// O(log N) lookup mapping a local GPU `[addr, addr + length)` range to its
     /// companion host staging buffer address, if the buffer is using host staging.
     fn staging_addr_for(&self, addr: u64, length: u64) -> Option<u64> {
-        let map = self.registered.lock().unwrap();
-        let (base, meta) = find_containing_entry(&map, addr, length, |m| m.length)?;
+        let st = self.state.lock().unwrap();
+        let (base, meta) = find_containing_entry(&st.registered, addr, length, |m| m.length)?;
         let staging_base = meta.staging_addr?;
         Some(staging_base + (addr - base))
     }
@@ -359,7 +412,12 @@ impl MemoryRegistry {
         mr: RegisteredMr,
         options: MemoryOptions,
     ) -> Result<()> {
-        let guard = RegistrationGuard::new(self.backend.as_ref(), self.memory.as_ref(), mr.handle, None);
+        let guard = RegistrationGuard::new(
+            self.backend.as_ref(),
+            self.memory.as_ref(),
+            mr.handle,
+            None,
+        );
         self.commit_registration(
             guard,
             RegisteredBufferMeta {
@@ -369,6 +427,7 @@ impl MemoryRegistry {
                 gdr_kind: mr.gdr_kind,
                 staging_addr: None,
                 staging_location: None,
+                unregistering: false,
             },
             vec![BufferDesc {
                 addr,
@@ -426,6 +485,7 @@ impl MemoryRegistry {
                 gdr_kind: GdrRegistrationKind::Host,
                 staging_addr: Some(staging_addr),
                 staging_location: Some(staging_loc.clone()),
+                unregistering: false,
             },
             vec![
                 BufferDesc {
@@ -468,15 +528,18 @@ impl MemoryRegistry {
         let staging_addr = meta.staging_addr;
 
         {
-            let mut map = self.registered.lock().unwrap();
-            if has_overlapping_range(&map, addr, length) {
+            let mut st = self.state.lock().unwrap();
+            if has_overlapping_range(&st.registered, addr, length) {
                 // `guard` drops here, automatically deregistering MR & freeing staging buffer
                 return Err(MagnumError::InvalidState(format!(
                     "concurrent registration conflict on [{addr:#x}, {:#x})",
                     addr.saturating_add(length)
                 )));
             }
-            map.insert(addr, meta);
+            if let Some(staging) = staging_addr {
+                st.staging_to_gpu.insert(staging, (addr, length));
+            }
+            st.registered.insert(addr, meta);
         }
 
         self.segments.update_local(|desc| {
@@ -490,7 +553,13 @@ impl MemoryRegistry {
             .publish_segment((*self.segments.local()).clone())
         {
             // Roll back local maps; `guard` drops on return to deregister MR & free staging
-            self.registered.lock().unwrap().remove(&addr);
+            {
+                let mut st = self.state.lock().unwrap();
+                st.registered.remove(&addr);
+                if let Some(staging) = staging_addr {
+                    st.staging_to_gpu.remove(&staging);
+                }
+            }
             self.segments.update_local(|desc| {
                 desc.remove_buffer(addr, length);
                 if let Some(staging) = staging_addr {

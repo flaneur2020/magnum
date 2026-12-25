@@ -2,6 +2,7 @@ pub mod grpc;
 pub mod in_memory;
 mod proto_conv;
 
+#[allow(clippy::result_large_err)]
 pub mod pb {
     tonic::include_proto!("magnum.control.v1");
 }

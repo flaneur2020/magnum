@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::memory::DmaBufInfo;
 use crate::segment::DeviceDesc;
 use crate::topology::MemType;
-use crate::types::{EndpointId, MrHandle, NicId, Notification, OpCode, Permission, SliceId};
+use crate::types::{EndpointId, MrHandle, NicId, OpCode, Permission, SliceId};
 
 /// RDMA Work Completion status (subset of `ibv_wc_status`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,11 +103,11 @@ pub struct RdmaWr {
     pub length: u64,
 }
 
-/// Pure RDMA verbs backend trait (MR registration, QP lifecycle, WRs/CQs, notifications).
+/// Pure RDMA verbs backend trait (MR registration, QP lifecycle, WRs/CQs).
 ///
-/// Host/GPU memory allocation and byte access are intentionally separated into
-/// [`crate::memory::MemorySpace`] so backend-specific memory representations
-/// do not leak into the verbs interface.
+/// Host/GPU memory allocation and byte access are separated into
+/// [`crate::memory::MemorySpace`], and out-of-band notifications are owned by
+/// [`crate::control::ControlPlane`], keeping this trait purely data-plane.
 pub trait RdmaBackend: Send + Sync {
     fn devices(&self) -> Vec<DeviceDesc>;
 
@@ -159,10 +159,4 @@ pub trait RdmaBackend: Send + Sync {
         shard_id: Option<usize>,
         max_entries: usize,
     ) -> Result<Vec<RdmaWorkCompletion>>;
-
-    /// Send an RDMA/control notification to a remote segment.
-    fn send_notification(&self, peer_segment: &str, notif: Notification) -> Result<()>;
-
-    /// Drain received notifications.
-    fn poll_notifications(&self) -> Result<Vec<Notification>>;
 }

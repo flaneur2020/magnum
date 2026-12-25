@@ -2,6 +2,7 @@ mod memory_registry;
 mod shard;
 mod worker;
 
+pub use memory_registry::LocalBufferInfo;
 pub use worker::{
     HandshakeDriver, QueuedHandshakeDriver, ShardedWorkerGuard, ThreadedHandshakeDriver,
     WorkerErrorHandler,
@@ -11,11 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::backend::{GdrRegistrationKind, RdmaBackend};
+use crate::backend::RdmaBackend;
 use crate::control::ControlPlane;
 use crate::engine::memory_registry::MemoryRegistry;
 use crate::engine::shard::{
-    EngineShard, LocalBatchId, ShardContext, MAX_SHARDS, PASSIVE_EP_BASE,
+    adapt_backend_for_shards, EngineShard, LocalBatchId, ShardContext, MAX_SHARDS, PASSIVE_EP_BASE,
 };
 use crate::error::{InvariantViolation, MagnumError, Result};
 use crate::memory::MemorySpace;
@@ -99,46 +100,27 @@ impl EngineBuilder {
             .handshake_driver
             .unwrap_or_else(|| Arc::new(ThreadedHandshakeDriver));
 
+        let backend = adapt_backend_for_shards(self.backend, num_shards);
+
         let mut local_desc = SegmentDesc::new(
             self.segment_name.clone(),
             machine_id,
             self.topology.clone(),
             rpc_addr.clone(),
         );
-        local_desc.memory.devices = self.backend.devices();
+        local_desc.memory.devices = backend.devices();
 
         let segments = Arc::new(SegmentManager::new(local_desc.clone()));
-        let registry = MemoryRegistry::new(
+        let registry = Arc::new(MemoryRegistry::new(
             self.params.gdr_mode,
             self.topology.clone(),
             Arc::clone(&self.memory),
-            Arc::clone(&self.backend),
+            Arc::clone(&backend),
             Arc::clone(&self.control),
             Arc::clone(&segments),
-        );
+        ));
 
-        let proto_cfg = ProtocolConfig {
-            num_qps_per_endpoint: self.params.endpoint.qp_mul_factor.max(1),
-            max_qp_wr: self.params.endpoint.max_qp_wr.max(1),
-            max_endpoints: self.params.endpoint.endpoint_store_cap.max(1),
-            max_retry_count: self.params.workers.max_retry_count.max(1),
-            block_size: self.params.workers.block_size.max(1),
-            slice_timeout_ns: self.params.workers.slice_timeout_ns,
-            rail_error_threshold: self.params.workers.rail_error_threshold,
-            rail_error_window_ns: self.params.workers.rail_error_window_ns,
-            rail_cooldown_ns: self.params.workers.rail_cooldown_ns,
-            rail_max_cooldown_ns: self.params.workers.rail_max_cooldown_ns,
-        };
-
-        let shards: Vec<Arc<EngineShard>> = (0..num_shards)
-            .map(|shard_id| {
-                Arc::new(EngineShard::new(
-                    shard_id,
-                    proto_cfg.clone(),
-                    &self.topology,
-                ))
-            })
-            .collect();
+        let proto_cfg = ProtocolConfig::from_params(&self.params);
 
         let ctx = Arc::new(ShardContext {
             segment_name: self.segment_name,
@@ -146,18 +128,28 @@ impl EngineBuilder {
             topology: self.topology,
             clock,
             memory: self.memory,
-            backend: self.backend,
+            backend,
             control: Arc::clone(&self.control),
             segments,
+            registry,
             handshake_driver,
         });
+
+        let shards: Vec<Arc<EngineShard>> = (0..num_shards)
+            .map(|shard_id| {
+                Arc::new(EngineShard::new(
+                    shard_id,
+                    proto_cfg.clone(),
+                    Arc::clone(&ctx),
+                ))
+            })
+            .collect();
 
         let inbound_notifications = Arc::new(Mutex::new(Vec::new()));
 
         let engine = Arc::new(TransferEngine {
             rpc_addr,
             ctx,
-            registry,
             shards,
             next_batch_shard: AtomicUsize::new(0),
             workers_running: AtomicBool::new(false),
@@ -178,7 +170,6 @@ impl EngineBuilder {
 pub struct TransferEngine {
     rpc_addr: String,
     ctx: Arc<ShardContext>,
-    registry: MemoryRegistry,
     shards: Vec<Arc<EngineShard>>,
     next_batch_shard: AtomicUsize,
     pub(crate) workers_running: AtomicBool,
@@ -331,11 +322,11 @@ impl TransferEngine {
     // =========================================================================
 
     pub fn allocate_local_memory(&self, size: usize, options: MemoryOptions) -> Result<u64> {
-        self.registry.allocate(size, options)
+        self.ctx.registry.allocate(size, options)
     }
 
     pub fn free_local_memory(&self, addr: u64) -> Result<()> {
-        self.registry.free(addr)
+        self.ctx.registry.free(addr)
     }
 
     pub fn register_local_memory(
@@ -344,21 +335,16 @@ impl TransferEngine {
         length: u64,
         options: MemoryOptions,
     ) -> Result<()> {
-        self.registry.register(addr, length, options)
+        self.ctx.registry.register(addr, length, options)
     }
 
     pub fn unregister_local_memory(&self, addr: u64) -> Result<()> {
-        self.registry.unregister(addr)
+        self.ctx.registry.unregister(addr)
     }
 
-    /// Inspect how a registered local buffer at `addr` was registered with the RDMA HCA.
-    pub fn buffer_gdr_kind(&self, addr: u64) -> Option<GdrRegistrationKind> {
-        self.registry.gdr_kind(addr)
-    }
-
-    /// Inspect the NUMA-local host location of a staged GPU buffer's companion bounce buffer.
-    pub fn buffer_staging_location(&self, addr: u64) -> Option<String> {
-        self.registry.staging_location(addr)
+    /// Inspect registration details (GDR mode and optional bounce-buffer staging) for a local buffer.
+    pub fn local_buffer_info(&self, addr: u64) -> Option<LocalBufferInfo> {
+        self.ctx.registry.buffer_info(addr)
     }
 
     pub fn write_local_buffer(&self, addr: u64, offset: usize, data: &[u8]) -> Result<()> {
@@ -441,14 +427,8 @@ impl TransferEngine {
         notification: Option<(SegmentId, Notification)>,
     ) -> Result<()> {
         let (shard, local_batch) = self.resolve_batch(batch_id)?;
-        let prepared = self.registry.prepare_transfer_requests(requests)?;
-        shard.submit_transfer(
-            &self.ctx,
-            local_batch,
-            prepared.requests,
-            notification,
-            &prepared.staged_read_ranges,
-        )
+        let requests = self.ctx.registry.prepare_transfer_requests(requests)?;
+        shard.submit_transfer(local_batch, requests, notification)
     }
 
     pub fn get_task_status(&self, batch_id: BatchId, task_idx: usize) -> Result<TaskStatus> {
@@ -463,14 +443,14 @@ impl TransferEngine {
 
     pub fn send_notification(&self, target_id: SegmentId, notif: Notification) -> Result<()> {
         let seg = self.ctx.segments.get(target_id)?;
-        self.ctx.backend.send_notification(&seg.name, notif)
+        self.ctx
+            .control
+            .send_notify(&seg.memory.rpc_server_addr, notif)
     }
 
     pub fn receive_notifications(&self) -> Result<Vec<Notification>> {
-        let mut out = self.ctx.backend.poll_notifications()?;
         let mut cp_notifs = self.inbound_notifications.lock().unwrap();
-        out.append(&mut *cp_notifs);
-        Ok(out)
+        Ok(std::mem::take(&mut *cp_notifs))
     }
 
     // =========================================================================
@@ -494,7 +474,7 @@ impl TransferEngine {
             .shards
             .get(shard_id)
             .ok_or_else(|| MagnumError::InvalidArgument(format!("invalid shard_id {shard_id}")))?;
-        shard.poll_work(&self.ctx, &self.shards)
+        shard.poll_work()
     }
 
     /// Wait until `batch_id` reaches a terminal status or `timeout` elapses,

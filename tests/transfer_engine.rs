@@ -638,11 +638,11 @@ fn gpu_direct_rdma_dmabuf_and_peermem_gpu_to_gpu_over_grpc() {
     let dst_gpu = node_b.allocate_local_memory(16384, gpu_opts_1).unwrap();
 
     assert_eq!(
-        node_a.buffer_gdr_kind(src_gpu),
+        node_a.local_buffer_info(src_gpu).map(|b| b.gdr_kind),
         Some(GdrRegistrationKind::DmaBuf)
     );
     assert_eq!(
-        node_b.buffer_gdr_kind(dst_gpu),
+        node_b.local_buffer_info(dst_gpu).map(|b| b.gdr_kind),
         Some(GdrRegistrationKind::DmaBuf)
     );
 
@@ -658,7 +658,7 @@ fn gpu_direct_rdma_dmabuf_and_peermem_gpu_to_gpu_over_grpc() {
         )
         .unwrap();
     assert_eq!(
-        node_a.buffer_gdr_kind(peermem_gpu),
+        node_a.local_buffer_info(peermem_gpu).map(|b| b.gdr_kind),
         Some(GdrRegistrationKind::PeerMem)
     );
     node_a.free_local_memory(peermem_gpu).unwrap();
@@ -786,14 +786,9 @@ fn gpu_host_staging_fallback_and_force_direct_rejection() {
     let gpu_readback = node_a.allocate_local_memory(12288, gpu_opts.clone()).unwrap();
     let remote_host = node_b.allocate_local_memory(12288, host_opts).unwrap();
 
-    assert_eq!(
-        node_a.buffer_gdr_kind(gpu_src),
-        Some(GdrRegistrationKind::Host)
-    );
-    assert_eq!(
-        node_a.buffer_staging_location(gpu_src).as_deref(),
-        Some("cpu:0")
-    );
+    let src_info = node_a.local_buffer_info(gpu_src).unwrap();
+    assert_eq!(src_info.gdr_kind, GdrRegistrationKind::Host);
+    assert_eq!(src_info.staging_location.as_deref(), Some("cpu:0"));
 
     let payload: Vec<u8> = (0..12288).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
     node_a.write_local_buffer(gpu_src, 0, &payload).unwrap();
@@ -943,8 +938,20 @@ fn numa_local_gpu_staging_and_resilient_h2d_error_cleanup() {
             },
         )
         .unwrap();
-    assert_eq!(node_a.buffer_staging_location(gpu0).as_deref(), Some("cpu:0"));
-    assert_eq!(node_a.buffer_staging_location(gpu1).as_deref(), Some("cpu:1"));
+    assert_eq!(
+        node_a
+            .local_buffer_info(gpu0)
+            .and_then(|b| b.staging_location)
+            .as_deref(),
+        Some("cpu:0")
+    );
+    assert_eq!(
+        node_a
+            .local_buffer_info(gpu1)
+            .and_then(|b| b.staging_location)
+            .as_deref(),
+        Some("cpu:1")
+    );
 
     // Verify duplicate / overlapping memory registration is rejected without leaking MRs
     let dup_err = node_a

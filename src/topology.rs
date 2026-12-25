@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{MemId, NicId, WILDCARD_LOCATION};
 
-/// Number of device priority tiers per memory domain (same as Mooncake TENT).
+/// Number of device priority tiers per memory domain (same PCIe switch, same NUMA, cross-NUMA).
 pub const DEVICE_PRIORITY_RANKS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,7 +42,6 @@ pub struct MemEntry {
 }
 
 /// Hardware topology mapping memory domains to prioritized NIC lists.
-/// Mirrors Mooncake TENT's `Topology`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Topology {
     pub nic_list: Vec<NicEntry>,

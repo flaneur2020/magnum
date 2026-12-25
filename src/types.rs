@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Local segment sentinel ID, matching Mooncake TENT's `LOCAL_SEGMENT_ID (0ull)`.
+/// Local segment sentinel ID (`0`).
 pub const LOCAL_SEGMENT_ID: SegmentId = SegmentId(0);
 
-/// Wildcard memory location, matching Mooncake TENT's `kWildcardLocation`.
+/// Wildcard memory location (`"*"`).
 pub const WILDCARD_LOCATION: &str = "*";
 
 macro_rules! define_id {
@@ -45,7 +45,7 @@ pub enum OpCode {
     Write,
 }
 
-/// Transfer status matching Mooncake TENT's `TransferStatusEnum`.
+/// Lifecycle status of a transfer task or batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TransferStatus {
     Initial,
@@ -108,7 +108,7 @@ pub enum Permission {
 /// Memory location string (e.g., `"cpu:0"`, `"cuda:0"`, or `"*"`).
 pub type Location = String;
 
-/// Transport type enum mirroring TENT's `TransportType`.
+/// Transport protocol kind advertised for a memory buffer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TransportType {
     #[default]
@@ -159,34 +159,12 @@ pub struct Notification {
     pub msg: String,
 }
 
-/// RDMA device parameters (from TENT `DeviceParams`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceParams {
-    pub num_cq_list: usize,
-    pub port: u8,
-    pub gid_index: i32,
-    pub max_cqe: usize,
-}
-
-impl Default for DeviceParams {
-    fn default() -> Self {
-        Self {
-            num_cq_list: 4,
-            port: 1,
-            gid_index: -1,
-            max_cqe: 4096,
-        }
-    }
-}
-
-/// RDMA endpoint parameters (from TENT `EndPointParams`).
+/// RDMA endpoint and queue-pair sizing parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointParams {
     pub endpoint_store_cap: usize,
     pub qp_mul_factor: usize,
-    pub max_sge: usize,
     pub max_qp_wr: usize,
-    pub max_inline_bytes: usize,
 }
 
 impl Default for EndpointParams {
@@ -194,14 +172,12 @@ impl Default for EndpointParams {
         Self {
             endpoint_store_cap: 1024,
             qp_mul_factor: 4,
-            max_sge: 4,
             max_qp_wr: 256,
-            max_inline_bytes: 64,
         }
     }
 }
 
-/// Worker & scheduling parameters (from TENT `WorkerParams`).
+/// Worker sharding, retry, timeout, and rail circuit-breaker parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerParams {
     pub num_workers: usize,
@@ -245,7 +221,6 @@ pub enum GdrMode {
 /// Top-level RDMA transport configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdmaParams {
-    pub device: DeviceParams,
     pub endpoint: EndpointParams,
     pub workers: WorkerParams,
     pub allow_cross_numa: bool,
@@ -256,7 +231,6 @@ pub struct RdmaParams {
 impl Default for RdmaParams {
     fn default() -> Self {
         Self {
-            device: DeviceParams::default(),
             endpoint: EndpointParams::default(),
             workers: WorkerParams::default(),
             allow_cross_numa: true,

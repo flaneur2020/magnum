@@ -10,7 +10,7 @@ use crate::error::{MagnumError, Result};
 use crate::memory::{MemorySpace, SimMemorySpace};
 use crate::segment::DeviceDesc;
 use crate::topology::{MemType, Topology};
-use crate::types::{EndpointId, MrHandle, NicId, Notification, OpCode};
+use crate::types::{EndpointId, MrHandle, NicId, OpCode};
 
 /// Observability counters for GPUDirect RDMA vs host RDMA activity on [`SimRdmaBackend`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -70,7 +70,6 @@ impl SimRdmaFabric {
             mrs: RwLock::new(BTreeMap::new()),
             endpoints: Mutex::new(BTreeMap::new()),
             shard_cqs: RwLock::new(BTreeMap::new()),
-            notifications: Mutex::new(VecDeque::new()),
             faults: Mutex::new(SimFaultConfig::default()),
             next_mr_handle: AtomicU64::new(1),
             gdr_supported: AtomicBool::new(true),
@@ -137,7 +136,6 @@ struct SimNodeState {
     mrs: RwLock<BTreeMap<MrHandle, RegisteredMr>>,
     endpoints: Mutex<BTreeMap<EndpointId, SimEndpoint>>,
     shard_cqs: RwLock<BTreeMap<usize, Arc<Mutex<VecDeque<RdmaWorkCompletion>>>>>,
-    notifications: Mutex<VecDeque<Notification>>,
     faults: Mutex<SimFaultConfig>,
     next_mr_handle: AtomicU64,
     gdr_supported: AtomicBool,
@@ -596,16 +594,5 @@ impl RdmaBackend for SimRdmaBackend {
             }
         }
         Ok(out)
-    }
-
-    fn send_notification(&self, peer_segment: &str, notif: Notification) -> Result<()> {
-        let peer = self.fabric.get_node(peer_segment)?;
-        peer.notifications.lock().unwrap().push_back(notif);
-        Ok(())
-    }
-
-    fn poll_notifications(&self) -> Result<Vec<Notification>> {
-        let mut q = self.state.notifications.lock().unwrap();
-        Ok(q.drain(..).collect())
     }
 }

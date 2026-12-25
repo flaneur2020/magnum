@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::topology::Topology;
 use crate::types::{NicId, TimestampNs};
 
-/// Per-(local_nic, remote_nic) rail health state with exponential backoff cooldown,
-/// mirroring Mooncake TENT's `RailMonitor::RailState`.
+/// Per-(local_nic, remote_nic) rail health state with exponential backoff cooldown.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RailState {
     pub error_count: u32,
@@ -18,9 +17,9 @@ pub struct RailState {
 
 /// Deterministic circuit-breaker & rail-optimized routing monitor.
 ///
-/// Unlike C++ TENT which calls `steady_clock::now()` internally, every method
-/// takes `now_ns: TimestampNs` explicitly so that it is 100% deterministic and
-/// directly verifiable against the Quint specification.
+/// Every method takes `now_ns: TimestampNs` explicitly rather than reading wall
+/// time internally, keeping rail transitions 100% deterministic and directly
+/// verifiable against the Quint specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RailMonitor {
     pub error_threshold: u32,

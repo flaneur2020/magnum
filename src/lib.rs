@@ -37,6 +37,6 @@ pub mod sieve;
 pub mod topology;
 pub mod types;
 
-pub use engine::{EngineBuilder, TransferEngine};
+pub use engine::{EngineBuilder, LocalBufferInfo, TransferEngine};
 pub use error::{InvariantViolation, MagnumError, Result};
 pub use types::*;

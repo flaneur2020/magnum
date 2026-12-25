@@ -1,22 +1,25 @@
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use crate::backend::{RdmaBackend, RdmaWorkCompletion, RdmaWr, WcStatus};
+use crate::backend::{
+    BackendCapabilities, MemoryRegSpec, RdmaBackend, RdmaWorkCompletion, RdmaWr, RegisteredMr,
+    WcStatus,
+};
 use crate::control::ControlPlane;
+use crate::engine::memory_registry::MemoryRegistry;
 use crate::engine::worker::HandshakeDriver;
 use crate::error::{InvariantViolation, MagnumError, Result};
 use crate::memory::MemorySpace;
 use crate::protocol::itf::{ItfTrace, TraceRecorder};
 use crate::protocol::{
-    EndpointStatus, EngineAction, EngineEffect, ProtocolConfig, ProtocolMachine, SliceState,
-    StepOutcome,
+    EndpointStatus, EngineAction, EngineEffect, ProtocolConfig, ProtocolMachine, StepOutcome,
 };
-use crate::segment::{BootstrapDesc, SegmentManager};
+use crate::segment::{BootstrapDesc, DeviceDesc, SegmentManager};
 use crate::topology::Topology;
 use crate::types::{
-    BatchId, Clock, EndpointId, Notification, PostPath, RdmaParams, ResourceCounts, SegmentId,
-    SliceId, TaskStatus, TimestampNs, TransferRequest, LOCAL_SEGMENT_ID,
+    BatchId, Clock, EndpointId, MrHandle, NicId, Notification, OpCode, PostPath, RdmaParams,
+    ResourceCounts, SegmentId, SliceId, TaskStatus, TimestampNs, TransferRequest, LOCAL_SEGMENT_ID,
 };
 
 /// Bit layout for globally unique shard-tagged IDs (`BatchId`, backend `SliceId`, backend `EndpointId`).
@@ -103,6 +106,125 @@ impl LocalSliceId {
     }
 }
 
+/// Adapts an [`RdmaBackend`] without native per-shard CQs (`!capabilities().sharded_cq`)
+/// into a sharded-CQ backend by demultiplexing polled completions into per-shard inboxes.
+///
+/// Pulling this adaptation to the backend boundary keeps [`EngineShard`] genuinely
+/// shared-nothing (it never needs a reference to sibling shards).
+struct ShardedCqAdapter {
+    inner: Arc<dyn RdmaBackend>,
+    inboxes: Vec<Mutex<VecDeque<RdmaWorkCompletion>>>,
+}
+
+impl ShardedCqAdapter {
+    fn new(inner: Arc<dyn RdmaBackend>, num_shards: usize) -> Self {
+        let inboxes = (0..num_shards)
+            .map(|_| Mutex::new(VecDeque::new()))
+            .collect();
+        Self { inner, inboxes }
+    }
+}
+
+impl RdmaBackend for ShardedCqAdapter {
+    fn devices(&self) -> Vec<DeviceDesc> {
+        self.inner.devices()
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        let mut caps = self.inner.capabilities();
+        caps.sharded_cq = true;
+        caps
+    }
+
+    fn register_memory(&self, spec: &MemoryRegSpec) -> Result<RegisteredMr> {
+        self.inner.register_memory(spec)
+    }
+
+    fn unregister_memory(&self, handle: MrHandle) -> Result<()> {
+        self.inner.unregister_memory(handle)
+    }
+
+    fn create_endpoint_qps(
+        &self,
+        ep_id: EndpointId,
+        local_nic: NicId,
+        num_qps: usize,
+    ) -> Result<(Vec<u32>, u32)> {
+        self.inner.create_endpoint_qps(ep_id, local_nic, num_qps)
+    }
+
+    fn connect_endpoint_qps(
+        &self,
+        ep_id: EndpointId,
+        peer_segment: &str,
+        peer_nic: &str,
+        peer_qp_nums: &[u32],
+        peer_notify_qp: u32,
+    ) -> Result<()> {
+        self.inner
+            .connect_endpoint_qps(ep_id, peer_segment, peer_nic, peer_qp_nums, peer_notify_qp)
+    }
+
+    fn reset_endpoint_qps(&self, ep_id: EndpointId) -> Result<()> {
+        self.inner.reset_endpoint_qps(ep_id)
+    }
+
+    fn destroy_endpoint_qps(&self, ep_id: EndpointId) -> Result<()> {
+        self.inner.destroy_endpoint_qps(ep_id)
+    }
+
+    fn post_rdma(&self, wr: RdmaWr) -> Result<()> {
+        self.inner.post_rdma(wr)
+    }
+
+    fn poll_cq(
+        &self,
+        shard_id: Option<usize>,
+        max_entries: usize,
+    ) -> Result<Vec<RdmaWorkCompletion>> {
+        let Some(sid) = shard_id else {
+            return self.inner.poll_cq(None, max_entries);
+        };
+        let mut out = Vec::with_capacity(max_entries);
+        if let Some(inbox) = self.inboxes.get(sid) {
+            let mut q = inbox.lock().unwrap();
+            while out.len() < max_entries {
+                match q.pop_front() {
+                    Some(wc) => out.push(wc),
+                    None => break,
+                }
+            }
+        }
+        if out.len() >= max_entries {
+            return Ok(out);
+        }
+
+        let polled = self.inner.poll_cq(None, max_entries)?;
+        for wc in polled {
+            let (owner, _) = LocalSliceId::from_backend(wc.slice_id);
+            if owner == sid && out.len() < max_entries {
+                out.push(wc);
+            } else if let Some(inbox) = self.inboxes.get(owner) {
+                inbox.lock().unwrap().push_back(wc);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Ensure the backend supports per-shard CQ polling (`poll_cq(Some(shard_id), ...)`),
+/// wrapping non-sharded backends in [`ShardedCqAdapter`].
+pub(crate) fn adapt_backend_for_shards(
+    backend: Arc<dyn RdmaBackend>,
+    num_shards: usize,
+) -> Arc<dyn RdmaBackend> {
+    if backend.capabilities().sharded_cq {
+        backend
+    } else {
+        Arc::new(ShardedCqAdapter::new(backend, num_shards))
+    }
+}
+
 /// Immutable runtime dependencies shared across all shards.
 pub(crate) struct ShardContext {
     pub segment_name: String,
@@ -113,23 +235,8 @@ pub(crate) struct ShardContext {
     pub backend: Arc<dyn RdmaBackend>,
     pub control: Arc<dyn ControlPlane>,
     pub segments: Arc<SegmentManager>,
+    pub registry: Arc<MemoryRegistry>,
     pub handshake_driver: Arc<dyn HandshakeDriver>,
-}
-
-/// Mapping from a staged host range to the user's GPU destination range for a staged Read.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StagedReadRange {
-    pub staging_base: u64,
-    pub gpu_base: u64,
-    pub length: u64,
-}
-
-/// Pending H2D copy for a single staged RDMA Read slice into local GPU memory.
-#[derive(Debug, Clone, Copy)]
-struct StagedReadCopy {
-    staging_addr: u64,
-    gpu_addr: u64,
-    length: u64,
 }
 
 type HandshakeResult = (LocalEndpointId, Result<()>);
@@ -138,44 +245,39 @@ struct ShardState {
     machine: ProtocolMachine,
     qp_rr: usize,
     recorder: Option<TraceRecorder>,
-    /// Per-shard pending H2D copies for staged GPU Read slices (drained strictly before `CompleteSliceOk`).
-    staged_reads: BTreeMap<SliceId, StagedReadCopy>,
 }
 
-/// Deep, encapsulated, shared-nothing shard owning an independent [`ProtocolMachine`],
-/// handshake completion channel, CQ inbox, and staged-read tracker.
+/// Deep, encapsulated, shared-nothing shard owning an independent [`ProtocolMachine`]
+/// and handshake completion channel.
 ///
 /// All internal fields are private: callers interact only through high-level shard
-/// methods, and operations on distinct shards never contend on any shared protocol lock.
+/// methods, and operations on distinct shards never contend on any shared protocol lock
+/// or reference sibling shards.
 pub(crate) struct EngineShard {
     shard_id: usize,
+    ctx: Arc<ShardContext>,
     poll_lock: Mutex<()>,
     state: Mutex<ShardState>,
     handshake_tx: Sender<HandshakeResult>,
     handshake_rx: Mutex<Receiver<HandshakeResult>>,
-    cq_tx: Sender<RdmaWorkCompletion>,
-    cq_rx: Mutex<Receiver<RdmaWorkCompletion>>,
 }
 
 impl EngineShard {
-    pub fn new(shard_id: usize, proto_cfg: ProtocolConfig, topology: &Topology) -> Self {
+    pub fn new(shard_id: usize, proto_cfg: ProtocolConfig, ctx: Arc<ShardContext>) -> Self {
         let mut machine = ProtocolMachine::new(proto_cfg);
-        machine.load_local_topology(topology);
+        machine.load_local_topology(&ctx.topology);
         let (handshake_tx, handshake_rx) = mpsc::channel();
-        let (cq_tx, cq_rx) = mpsc::channel();
         Self {
             shard_id,
+            ctx,
             poll_lock: Mutex::new(()),
             state: Mutex::new(ShardState {
                 machine,
                 qp_rr: 0,
                 recorder: None,
-                staged_reads: BTreeMap::new(),
             }),
             handshake_tx,
             handshake_rx: Mutex::new(handshake_rx),
-            cq_tx,
-            cq_rx: Mutex::new(cq_rx),
         }
     }
 
@@ -235,16 +337,14 @@ impl EngineShard {
 
     pub fn submit_transfer(
         &self,
-        ctx: &Arc<ShardContext>,
         local_batch: LocalBatchId,
         requests: Vec<TransferRequest>,
         notification: Option<(SegmentId, Notification)>,
-        staged_read_ranges: &[StagedReadRange],
     ) -> Result<()> {
-        let now_ns = ctx.clock.now_ns();
+        let now_ns = self.ctx.clock.now_ns();
         let outcome = {
             let mut st = self.state.lock().unwrap();
-            let outcome = Self::apply_action(
+            Self::apply_action(
                 &mut st,
                 EngineAction::SubmitTransfer {
                     batch_id: local_batch.raw(),
@@ -252,13 +352,9 @@ impl EngineShard {
                     notification,
                     now_ns,
                 },
-            )?;
-            if !staged_read_ranges.is_empty() {
-                Self::record_staged_read_slices(&mut st, &outcome.created_slices, staged_read_ranges);
-            }
-            outcome
+            )?
         };
-        self.execute_effects(ctx, outcome.effects)
+        self.execute_effects(outcome.effects)
     }
 
     pub fn task_status(&self, local_batch: LocalBatchId, task_idx: usize) -> Result<TaskStatus> {
@@ -276,30 +372,22 @@ impl EngineShard {
     /// Events drained destructively from channels or CQs are NEVER discarded on
     /// per-event errors: every drained event is processed, and the first error (if
     /// any) is returned after all phases complete.
-    pub fn poll_work(
-        &self,
-        ctx: &Arc<ShardContext>,
-        all_shards: &[Arc<EngineShard>],
-    ) -> Result<bool> {
+    pub fn poll_work(&self) -> Result<bool> {
         let _poll_guard = self.poll_lock.lock().unwrap();
-        let now_ns = ctx.clock.now_ns();
+        let now_ns = self.ctx.clock.now_ns();
         let mut did_work = false;
         let mut first_err: Option<MagnumError> = None;
 
-        did_work |= self.drain_handshakes(ctx, now_ns, &mut first_err);
-        did_work |= self.check_timeouts(ctx, now_ns, &mut first_err);
-        did_work |= self.drain_completions(ctx, all_shards, now_ns, &mut first_err);
-        did_work |= self.schedule_queued(ctx, now_ns, &mut first_err);
-        did_work |= self.reclaim_endpoints(ctx, &mut first_err);
+        did_work |= self.drain_handshakes(now_ns, &mut first_err);
+        did_work |= self.check_timeouts(now_ns, &mut first_err);
+        did_work |= self.drain_completions(now_ns, &mut first_err);
+        did_work |= self.schedule_queued(now_ns, &mut first_err);
+        did_work |= self.reclaim_endpoints(&mut first_err);
 
         match first_err {
             Some(err) => Err(err),
             None => Ok(did_work),
         }
-    }
-
-    fn enqueue_routed_completion(&self, wc: RdmaWorkCompletion) {
-        let _ = self.cq_tx.send(wc);
     }
 
     fn record_err(slot: &mut Option<MagnumError>, err: MagnumError) {
@@ -316,52 +404,7 @@ impl EngineShard {
         Ok(outcome)
     }
 
-    fn record_staged_read_slices(
-        st: &mut ShardState,
-        created_slices: &[SliceId],
-        staged_read_ranges: &[StagedReadRange],
-    ) {
-        let mut entries = Vec::new();
-        for &sid in created_slices {
-            if let Some(slice) = st.machine.state().slices.get(&sid) {
-                for r in staged_read_ranges {
-                    if slice.source_addr >= r.staging_base
-                        && slice.source_addr + slice.length <= r.staging_base + r.length
-                    {
-                        let off = slice.source_addr - r.staging_base;
-                        entries.push((
-                            sid,
-                            StagedReadCopy {
-                                staging_addr: slice.source_addr,
-                                gpu_addr: r.gpu_base + off,
-                                length: slice.length,
-                            },
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-        for (sid, copy) in entries {
-            st.staged_reads.insert(sid, copy);
-        }
-    }
-
-    fn prune_staged_read_if_terminal(st: &mut ShardState, slice_id: SliceId) {
-        if matches!(
-            st.machine.state().slices.get(&slice_id).map(|s| s.state),
-            Some(SliceState::Failed | SliceState::Timeout | SliceState::Canceled)
-        ) {
-            st.staged_reads.remove(&slice_id);
-        }
-    }
-
-    fn drain_handshakes(
-        &self,
-        ctx: &Arc<ShardContext>,
-        now_ns: TimestampNs,
-        first_err: &mut Option<MagnumError>,
-    ) -> bool {
+    fn drain_handshakes(&self, now_ns: TimestampNs, first_err: &mut Option<MagnumError>) -> bool {
         let finished: Vec<HandshakeResult> = {
             let rx = self.handshake_rx.lock().unwrap();
             let mut list = Vec::new();
@@ -387,7 +430,7 @@ impl EngineShard {
             };
             match outcome {
                 Ok(out) => {
-                    if let Err(e) = self.execute_effects(ctx, out.effects) {
+                    if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
                     }
                 }
@@ -397,12 +440,7 @@ impl EngineShard {
         did_work
     }
 
-    fn check_timeouts(
-        &self,
-        ctx: &Arc<ShardContext>,
-        now_ns: TimestampNs,
-        first_err: &mut Option<MagnumError>,
-    ) -> bool {
+    fn check_timeouts(&self, now_ns: TimestampNs, first_err: &mut Option<MagnumError>) -> bool {
         let timed_out = {
             let st = self.state.lock().unwrap();
             st.machine.timed_out_slice_ids(now_ns)
@@ -411,14 +449,11 @@ impl EngineShard {
         for slice_id in timed_out {
             let outcome = {
                 let mut st = self.state.lock().unwrap();
-                let res =
-                    Self::apply_action(&mut st, EngineAction::TimeoutSlice { slice_id, now_ns });
-                Self::prune_staged_read_if_terminal(&mut st, slice_id);
-                res
+                Self::apply_action(&mut st, EngineAction::TimeoutSlice { slice_id, now_ns })
             };
             match outcome {
                 Ok(out) => {
-                    if let Err(e) = self.execute_effects(ctx, out.effects) {
+                    if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
                     }
                 }
@@ -428,14 +463,8 @@ impl EngineShard {
         did_work
     }
 
-    fn drain_completions(
-        &self,
-        ctx: &Arc<ShardContext>,
-        all_shards: &[Arc<EngineShard>],
-        now_ns: TimestampNs,
-        first_err: &mut Option<MagnumError>,
-    ) -> bool {
-        let completions = match self.poll_completions(ctx, all_shards) {
+    fn drain_completions(&self, now_ns: TimestampNs, first_err: &mut Option<MagnumError>) -> bool {
+        let completions = match self.ctx.backend.poll_cq(Some(self.shard_id), 64) {
             Ok(list) => list,
             Err(e) => {
                 Self::record_err(first_err, e);
@@ -448,21 +477,23 @@ impl EngineShard {
             let (_, local_slice) = LocalSliceId::from_backend(wc.slice_id);
             let local_slice_id = local_slice.raw();
 
-            // For staged GPU Reads, perform the H2D copy strictly BEFORE transitioning
-            // the slice to Completed. If H2D fails, convert to CompleteSliceErr so the
-            // protocol machine releases QP depth and DeviceQuota cleanly instead of wedging.
+            // For host-staged GPU Reads, complete the H2D copy strictly BEFORE
+            // transitioning the slice to Completed. If H2D fails, convert to
+            // CompleteSliceErr so the protocol machine releases QP depth and
+            // DeviceQuota cleanly instead of wedging.
             let mut h2d_failed = false;
             if wc.status == WcStatus::Success {
-                let copy_opt = {
-                    let mut st = self.state.lock().unwrap();
-                    st.staged_reads.remove(&local_slice_id)
+                let read_range = {
+                    let st = self.state.lock().unwrap();
+                    st.machine
+                        .state()
+                        .slices
+                        .get(&local_slice_id)
+                        .filter(|s| s.opcode == OpCode::Read)
+                        .map(|s| (s.source_addr, s.length))
                 };
-                if let Some(copy) = copy_opt {
-                    if let Err(e) = ctx.memory.copy_between(
-                        copy.staging_addr,
-                        copy.gpu_addr,
-                        copy.length as usize,
-                    ) {
+                if let Some((src_addr, len)) = read_range {
+                    if let Err(e) = self.ctx.registry.finish_read_slice(src_addr, len) {
                         Self::record_err(first_err, e);
                         h2d_failed = true;
                     }
@@ -498,13 +529,11 @@ impl EngineShard {
 
             let outcome = {
                 let mut st = self.state.lock().unwrap();
-                let res = Self::apply_action(&mut st, action);
-                Self::prune_staged_read_if_terminal(&mut st, local_slice_id);
-                res
+                Self::apply_action(&mut st, action)
             };
             match outcome {
                 Ok(out) => {
-                    if let Err(e) = self.execute_effects(ctx, out.effects) {
+                    if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
                     }
                 }
@@ -514,12 +543,7 @@ impl EngineShard {
         did_work
     }
 
-    fn schedule_queued(
-        &self,
-        ctx: &Arc<ShardContext>,
-        now_ns: TimestampNs,
-        first_err: &mut Option<MagnumError>,
-    ) -> bool {
+    fn schedule_queued(&self, now_ns: TimestampNs, first_err: &mut Option<MagnumError>) -> bool {
         let queued = {
             let st = self.state.lock().unwrap();
             st.machine
@@ -534,8 +558,7 @@ impl EngineShard {
 
         let mut did_work = false;
         for (slice_id, src_addr, target_seg_id, dst_addr, length) in queued {
-            let path = match self.select_route(ctx, src_addr, target_seg_id, dst_addr, length, now_ns)
-            {
+            let path = match self.select_route(src_addr, target_seg_id, dst_addr, length, now_ns) {
                 Ok(p) => p,
                 Err(e) => {
                     Self::record_err(first_err, e);
@@ -574,7 +597,7 @@ impl EngineShard {
             };
             match effects_res {
                 Ok(effects) => {
-                    if let Err(e) = self.execute_effects(ctx, effects) {
+                    if let Err(e) = self.execute_effects(effects) {
                         Self::record_err(first_err, e);
                     }
                 }
@@ -584,11 +607,7 @@ impl EngineShard {
         did_work
     }
 
-    fn reclaim_endpoints(
-        &self,
-        ctx: &Arc<ShardContext>,
-        first_err: &mut Option<MagnumError>,
-    ) -> bool {
+    fn reclaim_endpoints(&self, first_err: &mut Option<MagnumError>) -> bool {
         let reclaimable = {
             let st = self.state.lock().unwrap();
             st.machine.reclaimable_endpoint_ids()
@@ -601,7 +620,7 @@ impl EngineShard {
             };
             match outcome {
                 Ok(out) => {
-                    if let Err(e) = self.execute_effects(ctx, out.effects) {
+                    if let Err(e) = self.execute_effects(out.effects) {
                         Self::record_err(first_err, e);
                     }
                 }
@@ -611,45 +630,16 @@ impl EngineShard {
         did_work
     }
 
-    fn poll_completions(
-        &self,
-        ctx: &ShardContext,
-        all_shards: &[Arc<EngineShard>],
-    ) -> Result<Vec<RdmaWorkCompletion>> {
-        if ctx.backend.capabilities().sharded_cq {
-            return ctx.backend.poll_cq(Some(self.shard_id), 64);
-        }
-
-        let mut own = Vec::new();
-        {
-            let rx = self.cq_rx.lock().unwrap();
-            while let Ok(wc) = rx.try_recv() {
-                own.push(wc);
-            }
-        }
-        let polled = ctx.backend.poll_cq(None, 64)?;
-        for wc in polled {
-            let (owner_shard, _) = LocalSliceId::from_backend(wc.slice_id);
-            if owner_shard == self.shard_id {
-                own.push(wc);
-            } else if let Some(target) = all_shards.get(owner_shard) {
-                target.enqueue_routed_completion(wc);
-            }
-        }
-        Ok(own)
-    }
-
     fn select_route(
         &self,
-        ctx: &ShardContext,
         src_addr: u64,
         target_seg_id: SegmentId,
         dst_addr: u64,
         length: u64,
         now_ns: TimestampNs,
     ) -> Result<PostPath> {
-        let local_seg = ctx.segments.local();
-        let target_seg = ctx.segments.get(target_seg_id)?;
+        let local_seg = self.ctx.segments.local();
+        let target_seg = self.ctx.segments.get(target_seg_id)?;
 
         let src_loc = local_seg
             .find_buffer(src_addr, length)
@@ -660,13 +650,14 @@ impl EngineShard {
             .map(|b| b.location.as_str())
             .unwrap_or("*");
 
-        let local_cands = ctx
+        let local_cands = self
+            .ctx
             .topology
-            .preferred_nics(src_loc, ctx.params.allow_cross_numa);
+            .preferred_nics(src_loc, self.ctx.params.allow_cross_numa);
         let remote_cands = target_seg
             .memory
             .topology
-            .preferred_nics(dst_loc, ctx.params.allow_cross_numa);
+            .preferred_nics(dst_loc, self.ctx.params.allow_cross_numa);
 
         let st = self.state.lock().unwrap();
         st.machine
@@ -674,12 +665,12 @@ impl EngineShard {
             .ok_or_else(|| MagnumError::NotFound("no RDMA route available".into()))
     }
 
-    fn execute_effects(&self, ctx: &Arc<ShardContext>, effects: Vec<EngineEffect>) -> Result<()> {
+    fn execute_effects(&self, effects: Vec<EngineEffect>) -> Result<()> {
         let shard_id = self.shard_id;
         for effect in effects {
             match effect {
                 EngineEffect::InitiateHandshake { ep_id, path } => {
-                    self.spawn_handshake(ctx, LocalEndpointId(ep_id), path);
+                    self.spawn_handshake(LocalEndpointId(ep_id), path);
                 }
 
                 EngineEffect::PostRdmaWr {
@@ -701,8 +692,8 @@ impl EngineShard {
                             .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?
                             .path
                     };
-                    let local_seg = ctx.segments.local();
-                    let remote_seg = ctx.segments.get(target_segment)?;
+                    let local_seg = self.ctx.segments.local();
+                    let remote_seg = self.ctx.segments.get(target_segment)?;
                     let lkey = local_seg
                         .find_buffer(source_addr, length)
                         .and_then(|b| b.lkey_for(path.local_nic))
@@ -720,7 +711,7 @@ impl EngineShard {
                             ))
                         })?;
 
-                    ctx.backend.post_rdma(RdmaWr {
+                    self.ctx.backend.post_rdma(RdmaWr {
                         shard_id,
                         slice_id: LocalSliceId(slice_id).to_backend(shard_id),
                         ep_id: LocalEndpointId(ep_id).to_backend(shard_id),
@@ -738,12 +729,14 @@ impl EngineShard {
                 }
 
                 EngineEffect::ResetEndpointQps { ep_id } => {
-                    ctx.backend
+                    self.ctx
+                        .backend
                         .reset_endpoint_qps(LocalEndpointId(ep_id).to_backend(shard_id))?;
                 }
 
                 EngineEffect::DestroyEndpoint { ep_id } => {
-                    ctx.backend
+                    self.ctx
+                        .backend
                         .destroy_endpoint_qps(LocalEndpointId(ep_id).to_backend(shard_id))?;
                 }
 
@@ -752,24 +745,21 @@ impl EngineShard {
                     notification,
                     ..
                 } => {
-                    let seg = ctx.segments.get(target_segment)?;
-                    ctx.backend.send_notification(&seg.name, notification)?;
+                    let seg = self.ctx.segments.get(target_segment)?;
+                    self.ctx
+                        .control
+                        .send_notify(&seg.memory.rpc_server_addr, notification)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn spawn_handshake(
-        &self,
-        ctx: &Arc<ShardContext>,
-        local_ep_id: LocalEndpointId,
-        path: PostPath,
-    ) {
+    fn spawn_handshake(&self, local_ep_id: LocalEndpointId, path: PostPath) {
         let backend_ep_id = local_ep_id.to_backend(self.shard_id);
         let tx = self.handshake_tx.clone();
-        let driver = Arc::clone(&ctx.handshake_driver);
-        let ctx = Arc::clone(ctx);
+        let driver = Arc::clone(&self.ctx.handshake_driver);
+        let ctx = Arc::clone(&self.ctx);
         let num_qps = ctx.params.endpoint.qp_mul_factor.max(1);
 
         driver.drive(Box::new(move || {

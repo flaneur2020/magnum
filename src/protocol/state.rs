@@ -6,8 +6,8 @@ use crate::quota::DeviceQuota;
 use crate::rail::RailMonitor;
 use crate::sieve::SieveEndpointStore;
 use crate::types::{
-    BatchId, EndpointId, Notification, OpCode, PostPath, SegmentId, SliceId, TaskId, TaskStatus,
-    TimestampNs, TransferRequest, TransferStatus,
+    BatchId, EndpointId, Notification, OpCode, PostPath, RdmaParams, SegmentId, SliceId, TaskId,
+    TaskStatus, TimestampNs, TransferRequest, TransferStatus,
 };
 
 /// Protocol-level configuration shared between Rust and the Quint specification.
@@ -23,6 +23,35 @@ pub struct ProtocolConfig {
     pub rail_error_window_ns: TimestampNs,
     pub rail_cooldown_ns: TimestampNs,
     pub rail_max_cooldown_ns: TimestampNs,
+}
+
+impl ProtocolConfig {
+    /// Construct a sanitized [`ProtocolConfig`] from top-level [`RdmaParams`].
+    pub fn from_params(params: &RdmaParams) -> Self {
+        Self {
+            num_qps_per_endpoint: params.endpoint.qp_mul_factor,
+            max_qp_wr: params.endpoint.max_qp_wr,
+            max_endpoints: params.endpoint.endpoint_store_cap,
+            max_retry_count: params.workers.max_retry_count,
+            block_size: params.workers.block_size,
+            slice_timeout_ns: params.workers.slice_timeout_ns,
+            rail_error_threshold: params.workers.rail_error_threshold,
+            rail_error_window_ns: params.workers.rail_error_window_ns,
+            rail_cooldown_ns: params.workers.rail_cooldown_ns,
+            rail_max_cooldown_ns: params.workers.rail_max_cooldown_ns,
+        }
+        .sanitized()
+    }
+
+    /// Enforce non-zero lower bounds required by protocol invariants.
+    pub fn sanitized(mut self) -> Self {
+        self.num_qps_per_endpoint = self.num_qps_per_endpoint.max(1);
+        self.max_qp_wr = self.max_qp_wr.max(1);
+        self.max_endpoints = self.max_endpoints.max(1);
+        self.max_retry_count = self.max_retry_count.max(1);
+        self.block_size = self.block_size.max(1);
+        self
+    }
 }
 
 impl Default for ProtocolConfig {
@@ -177,6 +206,7 @@ pub struct EngineState {
 
 impl EngineState {
     pub fn new(config: ProtocolConfig) -> Self {
+        let config = config.sanitized();
         let sieve = SieveEndpointStore::new(config.max_endpoints);
         Self {
             config,
