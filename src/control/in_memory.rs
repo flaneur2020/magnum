@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -13,11 +13,33 @@ pub struct InMemoryControlFabric {
     segments: RwLock<BTreeMap<String, SegmentDesc>>,
     bootstrap_handlers: RwLock<BTreeMap<String, BootstrapHandler>>,
     notify_handlers: RwLock<BTreeMap<String, NotifyHandler>>,
+    /// Directed partitioned pairs `(from_addr, to_addr)` simulating asymmetric network partitions.
+    partitioned: RwLock<BTreeSet<(String, String)>>,
 }
 
 impl InMemoryControlFabric {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Block control-plane RPCs in one direction (`from_addr -> to_addr`).
+    pub fn partition_one_way(&self, from_addr: &str, to_addr: &str) {
+        self.partitioned
+            .write()
+            .unwrap()
+            .insert((from_addr.to_string(), to_addr.to_string()));
+    }
+
+    /// Remove all simulated network partitions.
+    pub fn heal_partitions(&self) {
+        self.partitioned.write().unwrap().clear();
+    }
+
+    fn is_partitioned(&self, from_addr: &str, to_addr: &str) -> bool {
+        self.partitioned
+            .read()
+            .unwrap()
+            .contains(&(from_addr.to_string(), to_addr.to_string()))
     }
 
     /// Attach a node endpoint at `local_addr` (e.g. `"sim://node-a:9000"`).
@@ -108,6 +130,12 @@ impl ControlPlane for InMemoryControlNode {
     }
 
     fn bootstrap_rdma(&self, peer_rpc_addr: &str, req: BootstrapDesc) -> Result<BootstrapDesc> {
+        if self.fabric.is_partitioned(&self.local_addr, peer_rpc_addr) {
+            return Err(MagnumError::ControlPlane(format!(
+                "network partition: {} -> {peer_rpc_addr}",
+                self.local_addr
+            )));
+        }
         if consume_fault(&self.fail_next_bootstrap) {
             return Err(MagnumError::ControlPlane(
                 "injected bootstrap_rdma failure".into(),
@@ -127,6 +155,12 @@ impl ControlPlane for InMemoryControlNode {
     }
 
     fn send_notify(&self, peer_rpc_addr: &str, notif: Notification) -> Result<()> {
+        if self.fabric.is_partitioned(&self.local_addr, peer_rpc_addr) {
+            return Err(MagnumError::ControlPlane(format!(
+                "network partition: {} -> {peer_rpc_addr}",
+                self.local_addr
+            )));
+        }
         let handler = self
             .fabric
             .notify_handlers

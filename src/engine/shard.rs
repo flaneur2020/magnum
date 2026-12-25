@@ -507,9 +507,8 @@ impl EngineShard {
             let local_slice_id = local_slice.raw();
 
             // For host-staged GPU Reads, complete the H2D copy strictly BEFORE
-            // transitioning the slice to Completed. If H2D fails, convert to
-            // CompleteSliceErr so the protocol machine releases QP depth and
-            // DeviceQuota cleanly instead of wedging.
+            // transitioning the slice to Completed (only if the slice is actually Inflight,
+            // so a stale/duplicate WC can never overwrite GPU memory after completion/timeout).
             let mut h2d_failed = false;
             if wc.status == WcStatus::Success {
                 let read_range = {
@@ -518,7 +517,10 @@ impl EngineShard {
                         .state()
                         .slices
                         .get(&local_slice_id)
-                        .filter(|s| s.opcode == OpCode::Read)
+                        .filter(|s| {
+                            s.opcode == OpCode::Read
+                                && matches!(s.state, crate::protocol::SliceState::Inflight { .. })
+                        })
                         .map(|s| (s.source_addr, s.length))
                 };
                 if let Some((src_addr, len)) = read_range {
@@ -559,13 +561,16 @@ impl EngineShard {
             let (outcome, terminal_slice) = {
                 let mut st = self.state.lock().unwrap();
                 let res = Self::apply_action(&mut st, action);
-                let term = st
-                    .machine
-                    .state()
-                    .slices
-                    .get(&local_slice_id)
-                    .filter(|s| s.state.is_terminal())
-                    .map(|s| (s.source_addr, s.length));
+                let term = if res.is_ok() {
+                    st.machine
+                        .state()
+                        .slices
+                        .get(&local_slice_id)
+                        .filter(|s| s.state.is_terminal())
+                        .map(|s| (s.source_addr, s.length))
+                } else {
+                    None
+                };
                 (res, term)
             };
             if let Some((src_addr, len)) = terminal_slice {

@@ -17,14 +17,15 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::backend::sim::{SimRdmaBackend, SimRdmaFabric};
-use crate::backend::WcStatus;
+use crate::backend::{RdmaWorkCompletion, WcStatus};
 use crate::control::{InMemoryControlFabric, InMemoryControlNode};
 use crate::engine::{QueuedHandshakeDriver, TransferEngine};
 use crate::error::{MagnumError, Result};
 use crate::memory::{MemorySpace, SimMemorySpace};
+use crate::protocol::itf::ItfTrace;
 use crate::topology::Topology;
 use crate::types::{
-    BatchId, GdrMode, MemoryOptions, NicId, Notification, OpCode, RdmaParams, SegmentId,
+    BatchId, GdrMode, MemoryOptions, NicId, Notification, OpCode, RdmaParams, SegmentId, SliceId,
     TransferRequest, TransferStatus, VirtualClock,
 };
 
@@ -107,6 +108,7 @@ pub struct DstSummary {
     pub staged_gpu_reads_verified: usize,
     pub sharded_cq_adapter_batches: usize,
     pub inflight_free_rejections: usize,
+    pub spurious_wcs_injected: usize,
     pub wqes_delivered: usize,
     pub faults_injected: usize,
     pub handshakes_driven: usize,
@@ -289,6 +291,26 @@ impl SimWorld {
         })
     }
 
+    /// Enable ITF trace recording on every node and shard for reverse-direction validation.
+    pub fn enable_trace_recording(&self) {
+        for node in &self.nodes {
+            node.engine.enable_trace_recording();
+        }
+    }
+
+    /// Export all recorded `(node_name, shard_id, ItfTrace)` tuples.
+    pub fn take_all_itf_traces(&self) -> Vec<(String, usize, ItfTrace)> {
+        let mut out = Vec::new();
+        for node in &self.nodes {
+            for shard_id in 0..node.engine.num_shards() {
+                if let Some(trace) = node.engine.take_shard_itf_trace(shard_id) {
+                    out.push((node.name.clone(), shard_id, trace));
+                }
+            }
+        }
+        out
+    }
+
     /// Run the full deterministic simulation (chaos phase + healing/quiescence + teardown leak check).
     pub fn run(&mut self) -> Result<DstSummary> {
         let mut summary = DstSummary {
@@ -383,7 +405,28 @@ impl SimWorld {
                 }
             }
 
-            // Poll all engines (injected post_rdma or H2D copy errors may return Err;
+            // Adversarial check: inject a spurious/stale WC for a non-inflight slice ID
+            // and verify EngineShard rejects it without corrupting quota, pins, or memory.
+            if self.rng.gen_percent(15) && summary.wqes_delivered > 0 {
+                let n = self.rng.gen_range(self.nodes.len());
+                let shard_id = self.rng.gen_range(self.nodes[n].engine.num_shards());
+                let bogus_slice = SliceId(((shard_id as u64) << 48) | 0x00FF_FFFF);
+                let status = if self.rng.gen_percent(50) {
+                    WcStatus::Success
+                } else {
+                    WcStatus::FlushErr
+                };
+                self.nodes[n].backend.inject_spurious_wc(
+                    shard_id,
+                    RdmaWorkCompletion {
+                        slice_id: bogus_slice,
+                        status,
+                    },
+                );
+                summary.spurious_wcs_injected += 1;
+            }
+
+            // Poll all engines (injected post_rdma, stale WC, or H2D copy errors may return Err;
             // fault-resilient draining guarantees sibling events still make progress)
             for node in &self.nodes {
                 let _ = node.engine.poll_once();

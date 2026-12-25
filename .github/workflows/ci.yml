@@ -5,6 +5,7 @@ on:
     branches: [master, main]
   pull_request:
     branches: [master, main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -65,8 +66,8 @@ jobs:
           npm install -g @informalsystems/quint
           sudo apt-get update && sudo apt-get install -y libibverbs1 protobuf-compiler
 
-      - name: Run unit, integration, and Quint ITF conformance tests
-        run: cargo test --features ibverbs
+      - name: Run unit, integration, FFI shim, DST, and Quint ITF conformance tests
+        run: cargo test --all-features
 
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
@@ -86,3 +87,59 @@ jobs:
 
       - name: Run Miri on unit tests and property fuzzers
         run: cargo +nightly miri test --lib
+
+  sanitizers:
+    name: ThreadSanitizer (TSan) Concurrency Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Run TSan on concurrency & gRPC chaos harnesses
+        env:
+          RUSTFLAGS: "-Z sanitizer=thread"
+        run: cargo +nightly test -Z build-std --target x86_64-unknown-linux-gnu --test concurrency_and_chaos
+
+  symbolic-verify:
+    name: Apalache Symbolic Verification (memory_registry)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install Quint
+        run: npm install -g @informalsystems/quint
+
+      - name: Symbolically verify memory_registry invariants with Apalache
+        run: quint verify quint/memory_registry.qnt --invariant=all_invariants --max-steps=8
+
+  mutants:
+    name: Mutation Testing (manual trigger)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install protoc and cargo-mutants
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+          cargo install cargo-mutants --locked
+
+      - name: Run cargo-mutants on safety-critical modules
+        run: cargo mutants --file src/engine/memory_registry.rs --file src/sieve.rs --file src/rail.rs -- --test dst --test transfer_engine

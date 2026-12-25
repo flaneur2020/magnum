@@ -261,6 +261,12 @@ impl SimRdmaBackend {
             .count()
     }
 
+    /// Inject a spurious/duplicate/stale work completion directly into `shard_id`'s CQ
+    /// (for adversarial DST testing of stale CQ rejection).
+    pub fn inject_spurious_wc(&self, shard_id: usize, wc: RdmaWorkCompletion) {
+        self.state.push_cq(shard_id, wc);
+    }
+
     /// Snapshot GDR vs host registration and byte counters for verification.
     pub fn gdr_stats(&self) -> SimGdrStats {
         SimGdrStats {
