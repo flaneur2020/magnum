@@ -13,8 +13,12 @@ pub use worker::{
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Upper bound on queued unread control-plane notifications per engine.
+const MAX_INBOUND_NOTIFICATIONS: usize = 1024;
 
 use crate::backend::RdmaBackend;
 use crate::control::ControlPlane;
@@ -102,7 +106,7 @@ impl EngineBuilder {
         let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock::new()));
         let handshake_driver = self
             .handshake_driver
-            .unwrap_or_else(|| Arc::new(ThreadedHandshakeDriver));
+            .unwrap_or_else(|| Arc::new(ThreadedHandshakeDriver::new()));
 
         let backend = adapt_backend_for_shards(self.backend, num_shards);
 
@@ -149,7 +153,7 @@ impl EngineBuilder {
             })
             .collect();
 
-        let inbound_notifications = Arc::new(Mutex::new(Vec::new()));
+        let (notify_tx, notify_rx) = mpsc::sync_channel::<Notification>(MAX_INBOUND_NOTIFICATIONS);
 
         let engine = Arc::new(TransferEngine {
             rpc_addr,
@@ -157,10 +161,10 @@ impl EngineBuilder {
             shards,
             next_batch_shard: AtomicUsize::new(0),
             workers_running: AtomicBool::new(false),
-            inbound_notifications: Arc::clone(&inbound_notifications),
+            notify_rx: Mutex::new(notify_rx),
         });
 
-        engine.install_control_handlers(inbound_notifications);
+        engine.install_control_handlers(notify_tx);
         self.control.publish_segment(local_desc)?;
 
         Ok(engine)
@@ -177,7 +181,7 @@ pub struct TransferEngine {
     shards: Vec<Arc<EngineShard>>,
     next_batch_shard: AtomicUsize,
     pub(crate) workers_running: AtomicBool,
-    inbound_notifications: Arc<Mutex<Vec<Notification>>>,
+    notify_rx: Mutex<Receiver<Notification>>,
 }
 
 impl TransferEngine {
@@ -192,7 +196,7 @@ impl TransferEngine {
         EngineBuilder::new(segment_name, topology, memory, backend, control)
     }
 
-    fn install_control_handlers(&self, inbound_notifications: Arc<Mutex<Vec<Notification>>>) {
+    fn install_control_handlers(&self, notify_tx: SyncSender<Notification>) {
         let backend_for_bs = Arc::clone(&self.ctx.backend);
         let seg_name_for_bs = self.ctx.segment_name.clone();
         let num_qps = self.ctx.params.endpoint.qp_mul_factor.max(1);
@@ -271,8 +275,15 @@ impl TransferEngine {
         self.ctx
             .control
             .register_notify_handler(Arc::new(move |notif: Notification| {
-                inbound_notifications.lock().unwrap().push(notif);
-                Ok(())
+                match notify_tx.try_send(notif) {
+                    Ok(()) => Ok(()),
+                    Err(TrySendError::Full(_)) => Err(MagnumError::Busy(
+                        "inbound notification queue full".into(),
+                    )),
+                    Err(TrySendError::Disconnected(_)) => Err(MagnumError::InvalidState(
+                        "engine notification receiver closed".into(),
+                    )),
+                }
             }));
     }
 
@@ -509,8 +520,12 @@ impl TransferEngine {
     }
 
     pub fn receive_notifications(&self) -> Result<Vec<Notification>> {
-        let mut cp_notifs = self.inbound_notifications.lock().unwrap();
-        Ok(std::mem::take(&mut *cp_notifs))
+        let rx = self.notify_rx.lock().unwrap();
+        let mut out = Vec::new();
+        while let Ok(notif) = rx.try_recv() {
+            out.push(notif);
+        }
+        Ok(out)
     }
 
     // =========================================================================

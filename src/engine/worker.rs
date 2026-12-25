@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -16,13 +17,80 @@ pub trait HandshakeDriver: Send + Sync {
     fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>);
 }
 
-/// Default production driver: executes each handshake on a background thread.
-#[derive(Default)]
-pub struct ThreadedHandshakeDriver;
+type HandshakeTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// Default production driver: fixed-size worker thread pool backed by a bounded
+/// [`std::sync::mpsc::sync_channel`].
+///
+/// Guarantees bounded concurrency (no unbounded fire-and-forget `std::thread::spawn`
+/// storms) and joins every worker thread cleanly on [`Drop`].
+pub struct ThreadedHandshakeDriver {
+    tx: Mutex<Option<SyncSender<HandshakeTask>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Default for ThreadedHandshakeDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThreadedHandshakeDriver {
+    /// Create a pool with 4 worker threads and a bounded queue of 256 pending handshakes.
+    pub fn new() -> Self {
+        Self::with_capacity(4, 256)
+    }
+
+    /// Create a pool with `num_threads` worker threads and a bounded queue of `queue_cap`.
+    pub fn with_capacity(num_threads: usize, queue_cap: usize) -> Self {
+        let num_threads = num_threads.max(1);
+        let queue_cap = queue_cap.max(1);
+        let (tx, rx) = mpsc::sync_channel::<HandshakeTask>(queue_cap);
+        let rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(num_threads);
+
+        for i in 0..num_threads {
+            let rx_clone = Arc::clone(&rx);
+            let handle = std::thread::Builder::new()
+                .name(format!("magnum-handshake-{i}"))
+                .spawn(move || loop {
+                    let task = {
+                        let guard = rx_clone.lock().unwrap();
+                        guard.recv()
+                    };
+                    match task {
+                        Ok(f) => f(),
+                        Err(_) => break,
+                    }
+                })
+                .expect("failed to spawn handshake pool worker");
+            workers.push(handle);
+        }
+
+        Self {
+            tx: Mutex::new(Some(tx)),
+            workers: Mutex::new(workers),
+        }
+    }
+}
 
 impl HandshakeDriver for ThreadedHandshakeDriver {
-    fn drive(&self, task: Box<dyn FnOnce() + Send + 'static>) {
-        std::thread::spawn(task);
+    fn drive(&self, task: HandshakeTask) {
+        let sender = self.tx.lock().unwrap().clone();
+        if let Some(tx) = sender {
+            let _ = tx.send(task);
+        }
+    }
+}
+
+impl Drop for ThreadedHandshakeDriver {
+    fn drop(&mut self) {
+        // Close the channel first so all pool workers wake up and exit.
+        let _ = self.tx.lock().unwrap().take();
+        let handles: Vec<JoinHandle<()>> = self.workers.lock().unwrap().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
+        }
     }
 }
 

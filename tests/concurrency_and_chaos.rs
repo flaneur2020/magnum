@@ -334,3 +334,138 @@ fn real_grpc_threaded_chaos_and_peer_buffer_rotation() {
     node_a.check_invariants().unwrap();
     assert!(node_a.active_resource_counts().is_quiescent());
 }
+
+/// Static architecture harness: forbid fire-and-forget `std::thread::spawn` in
+/// production `src/` code so every spawned OS thread is owned by a `JoinHandle`
+/// (allowing only the documented Tokio runtime drop-offload in `src/control/grpc.rs`).
+#[test]
+fn no_fire_and_forget_thread_spawns_in_production_src() {
+    fn visit_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    visit_rs_files(&src_root, &mut files);
+    assert!(!files.is_empty());
+
+    for path in files {
+        let rel = path.strip_prefix(&src_root).unwrap().to_string_lossy();
+        if rel == "control/grpc.rs" {
+            // Documented Tokio Runtime::shutdown_timeout offload when Drop runs inside Tokio
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        let has_code_spawn = content
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .any(|l| l.contains("std::thread::spawn"));
+        assert!(
+            !has_code_spawn,
+            "disallowed fire-and-forget `std::thread::spawn` found in src/{rel}; use a bounded thread pool or tracked JoinHandle"
+        );
+    }
+}
+
+#[test]
+fn threaded_handshake_driver_bounds_concurrency_and_joins_on_drop() {
+    use magnum::engine::{HandshakeDriver, ThreadedHandshakeDriver};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let driver = ThreadedHandshakeDriver::with_capacity(2, 8);
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+
+    for _ in 0..24 {
+        let a = Arc::clone(&active);
+        let m = Arc::clone(&max_seen);
+        let c = Arc::clone(&completed);
+        driver.drive(Box::new(move || {
+            let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+            m.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(2));
+            a.fetch_sub(1, Ordering::SeqCst);
+            c.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+
+    // Dropping the driver closes the bounded sync_channel and joins every worker thread
+    drop(driver);
+
+    assert_eq!(completed.load(Ordering::SeqCst), 24);
+    assert!(
+        max_seen.load(Ordering::SeqCst) <= 2,
+        "handshake pool exceeded configured 2-thread concurrency bound: {}",
+        max_seen.load(Ordering::SeqCst)
+    );
+}
+
+#[test]
+fn inbound_notification_sync_channel_enforces_backpressure_bound() {
+    use magnum::control::ControlPlane;
+    use magnum::Notification;
+
+    let fabric = SimRdmaFabric::new();
+    let cp_fabric = InMemoryControlFabric::new();
+    let topo = Topology::synthetic(1, 1, 100);
+    let backend = fabric.attach_node("notif-cap-node", &topo);
+    let control = cp_fabric.attach_node("sim://notif-cap-node:9000");
+
+    let engine = TransferEngine::builder(
+        "notif-cap-node",
+        topo,
+        backend.memory_space(),
+        backend,
+        control.clone(),
+    )
+    .build()
+    .unwrap();
+
+    // Fill the bounded inbound notification sync_channel to capacity (1024)
+    for i in 0..1024 {
+        control
+            .send_notify(
+                "sim://notif-cap-node:9000",
+                Notification {
+                    name: format!("n-{i}"),
+                    msg: "ok".into(),
+                },
+            )
+            .unwrap();
+    }
+
+    // 1025th unread notification MUST return Busy (never OOM / grow unboundedly)
+    let overflow = control.send_notify(
+        "sim://notif-cap-node:9000",
+        Notification {
+            name: "overflow".into(),
+            msg: "full".into(),
+        },
+    );
+    assert!(
+        matches!(overflow, Err(MagnumError::Busy(_))),
+        "expected Busy when inbound notification channel is full, got {overflow:?}"
+    );
+
+    // Draining frees capacity so new notifications succeed immediately
+    let drained = engine.receive_notifications().unwrap();
+    assert_eq!(drained.len(), 1024);
+    control
+        .send_notify(
+            "sim://notif-cap-node:9000",
+            Notification {
+                name: "after-drain".into(),
+                msg: "ok".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(engine.receive_notifications().unwrap().len(), 1);
+}

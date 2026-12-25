@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -100,18 +100,50 @@ impl pb::control_service_server::ControlService for GrpcControlServiceImpl {
     }
 }
 
+/// Maximum number of cached peer HTTP/2 channels before evicting the oldest entry.
+const MAX_CACHED_CHANNELS: usize = 256;
+
+#[derive(Default)]
+struct ChannelPool {
+    map: BTreeMap<String, Channel>,
+    order: VecDeque<String>,
+}
+
+impl ChannelPool {
+    fn get(&self, uri: &str) -> Option<Channel> {
+        self.map.get(uri).cloned()
+    }
+
+    fn insert(&mut self, uri: String, ch: Channel) -> Channel {
+        if let Some(existing) = self.map.get(&uri) {
+            return existing.clone();
+        }
+        while self.map.len() >= MAX_CACHED_CHANNELS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.map.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(uri.clone());
+        self.map.insert(uri, ch.clone());
+        ch
+    }
+}
+
 /// Complete gRPC-backed [`ControlPlane`] implementation powered by Tonic over HTTP/2.
 ///
 /// Decouples peer service discovery ([`PeerDirectory`]) from HTTP/2 RPC transport,
-/// supports sharing an external Tokio runtime [`Handle`], and caches multiplexed
-/// client channels per peer address.
+/// supports sharing an external Tokio runtime [`Handle`], and delegates per-peer
+/// HTTP/2 connection pooling & lazy reconnect to Tonic's [`Channel`] inside a
+/// bounded [`ChannelPool`].
 pub struct GrpcControlPlane {
     owned_runtime: Option<Runtime>,
     handle: Handle,
     local_addr: String,
     local_segment: Arc<RwLock<Option<SegmentDesc>>>,
     directory: Arc<dyn PeerDirectory>,
-    channels: RwLock<BTreeMap<String, Channel>>,
+    channels: RwLock<ChannelPool>,
     bootstrap_handler: Arc<RwLock<Option<BootstrapHandler>>>,
     notify_handler: Arc<RwLock<Option<NotifyHandler>>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
@@ -183,7 +215,7 @@ impl GrpcControlPlane {
             local_addr,
             local_segment,
             directory,
-            channels: RwLock::new(BTreeMap::new()),
+            channels: RwLock::new(ChannelPool::default()),
             bootstrap_handler,
             notify_handler,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
@@ -202,7 +234,7 @@ impl GrpcControlPlane {
 
     fn channel_for(&self, peer_addr: &str) -> Result<Channel> {
         let uri = normalize_grpc_uri(peer_addr);
-        if let Some(ch) = self.channels.read().unwrap().get(&uri).cloned() {
+        if let Some(ch) = self.channels.read().unwrap().get(&uri) {
             return Ok(ch);
         }
 
@@ -211,13 +243,11 @@ impl GrpcControlPlane {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15));
 
-        let ch = self
-            .run_blocking(endpoint.connect())
-            .map_err(|e| MagnumError::ControlPlane(format!("gRPC connect {uri} failed: {e}")))?;
-
-        let mut map = self.channels.write().unwrap();
-        let entry = map.entry(uri).or_insert_with(|| ch.clone());
-        Ok(entry.clone())
+        // Reuse Tonic/Hyper's built-in lazy HTTP/2 connection pooling & reconnect,
+        // entering `self.handle` so Tower's background Buffer task binds to our runtime.
+        let _guard = self.handle.enter();
+        let ch = endpoint.connect_lazy();
+        Ok(self.channels.write().unwrap().insert(uri, ch))
     }
 
     fn run_blocking<F: std::future::Future>(&self, fut: F) -> F::Output {

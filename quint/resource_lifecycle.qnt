@@ -18,6 +18,10 @@ module resource_lifecycle {
   pure val NUM_SHARDS: int = 2
   pure val SEG_NAMES: Set[SegName] = Set(1, 2, 3)
   pure val MAX_BATCHES: int = 2
+  pure val MAX_CHANNELS: int = 2
+  pure val MAX_HS_QUEUE: int = 2
+  pure val HS_POOL_THREADS: int = 2
+  pure val MAX_NOTIFS: int = 2
 
   pure def removeIntKey(m: int -> int, k: int): int -> int =
     m.keys().exclude(Set(k)).mapBy(x => m.get(x))
@@ -55,6 +59,13 @@ module resource_lifecycle {
   var live_slices: Set[SliceId]
   var non_terminal_slices: Set[SliceId]
 
+  // 6. Bounded gRPC ChannelPool, Handshake Thread Pool, and Inbound Notification sync_channel
+  var grpc_channels: Set[PeerPath]
+  var hs_pool_alive: bool
+  var hs_threads: int
+  var hs_queue: int
+  var inbound_notifs: int
+
   action init = all {
     next_passive_ep' = 1,
     passive_eps' = Map(),
@@ -72,6 +83,38 @@ module resource_lifecycle {
     batch_slices' = Map(),
     live_slices' = Set(),
     non_terminal_slices' = Set(),
+    grpc_channels' = Set(),
+    hs_pool_alive' = true,
+    hs_threads' = HS_POOL_THREADS,
+    hs_queue' = 0,
+    inbound_notifs' = 0,
+  }
+
+  action keepBoundedResources = all {
+    grpc_channels' = grpc_channels,
+    hs_pool_alive' = hs_pool_alive,
+    hs_threads' = hs_threads,
+    hs_queue' = hs_queue,
+    inbound_notifs' = inbound_notifs,
+  }
+
+  action keepCoreResources = all {
+    next_passive_ep' = next_passive_ep,
+    passive_eps' = passive_eps,
+    backend_passive_qps' = backend_passive_qps,
+    worker_lease' = worker_lease,
+    spawned_threads' = spawned_threads,
+    active_guards' = active_guards,
+    open_dmabuf_fds' = open_dmabuf_fds,
+    next_seg_id' = next_seg_id,
+    seg_id_to_name' = seg_id_to_name,
+    seg_name_to_id' = seg_name_to_id,
+    seg_cache' = seg_cache,
+    next_batch_id' = next_batch_id,
+    next_slice_id' = next_slice_id,
+    batch_slices' = batch_slices,
+    live_slices' = live_slices,
+    non_terminal_slices' = non_terminal_slices,
   }
 
   // =========================================================================
@@ -106,6 +149,7 @@ module resource_lifecycle {
       batch_slices' = batch_slices,
       live_slices' = live_slices,
       non_terminal_slices' = non_terminal_slices,
+      keepBoundedResources,
     }
   }
 
@@ -128,6 +172,7 @@ module resource_lifecycle {
     batch_slices' = batch_slices,
     live_slices' = live_slices,
     non_terminal_slices' = non_terminal_slices,
+    keepBoundedResources,
   }
 
   // =========================================================================
@@ -152,6 +197,7 @@ module resource_lifecycle {
     batch_slices' = batch_slices,
     live_slices' = live_slices,
     non_terminal_slices' = non_terminal_slices,
+    keepBoundedResources,
   }
 
   // Partial thread spawn fails: already-spawned threads are joined and lease is released.
@@ -173,6 +219,7 @@ module resource_lifecycle {
     batch_slices' = batch_slices,
     live_slices' = live_slices,
     non_terminal_slices' = non_terminal_slices,
+    keepBoundedResources,
   }
 
   action dropWorkerGuard: bool = all {
@@ -194,6 +241,7 @@ module resource_lifecycle {
     batch_slices' = batch_slices,
     live_slices' = live_slices,
     non_terminal_slices' = non_terminal_slices,
+    keepBoundedResources,
   }
 
   // =========================================================================
@@ -218,6 +266,7 @@ module resource_lifecycle {
     batch_slices' = batch_slices,
     live_slices' = live_slices,
     non_terminal_slices' = non_terminal_slices,
+    keepBoundedResources,
   }
 
   // =========================================================================
@@ -245,6 +294,7 @@ module resource_lifecycle {
       batch_slices' = batch_slices,
       live_slices' = live_slices,
       non_terminal_slices' = non_terminal_slices,
+      keepBoundedResources,
     }
   }
 
@@ -266,6 +316,7 @@ module resource_lifecycle {
     batch_slices' = batch_slices,
     live_slices' = live_slices,
     non_terminal_slices' = non_terminal_slices,
+    keepBoundedResources,
   }
 
   action closeRemoteSegment(sid: SegId): bool = all {
@@ -288,6 +339,7 @@ module resource_lifecycle {
       batch_slices' = batch_slices,
       live_slices' = live_slices,
       non_terminal_slices' = non_terminal_slices,
+      keepBoundedResources,
     }
   }
 
@@ -315,6 +367,7 @@ module resource_lifecycle {
       batch_slices' = batch_slices.put(bid, Set()),
       live_slices' = live_slices,
       non_terminal_slices' = non_terminal_slices,
+      keepBoundedResources,
     }
   }
 
@@ -339,6 +392,7 @@ module resource_lifecycle {
       batch_slices' = batch_slices.put(bid, batch_slices.get(bid).union(Set(sid))),
       live_slices' = live_slices.union(Set(sid)),
       non_terminal_slices' = non_terminal_slices.union(Set(sid)),
+      keepBoundedResources,
     }
   }
 
@@ -360,6 +414,7 @@ module resource_lifecycle {
     batch_slices' = batch_slices,
     live_slices' = live_slices,
     non_terminal_slices' = non_terminal_slices.exclude(Set(sid)),
+    keepBoundedResources,
   }
 
   action freeBatch(bid: BatchId): bool = all {
@@ -383,7 +438,79 @@ module resource_lifecycle {
       batch_slices' = removeBatchSlicesKey(batch_slices, bid),
       live_slices' = live_slices.exclude(owned),
       non_terminal_slices' = non_terminal_slices,
+      keepBoundedResources,
     }
+  }
+
+  // =========================================================================
+  // 6. Bounded gRPC ChannelPool, Handshake Pool, and Inbound Notification Channel
+  // =========================================================================
+
+  action cacheGrpcChannel(p: PeerPath): bool = all {
+    PEER_PATHS.contains(p),
+    val withNew = grpc_channels.union(Set(p))
+    val overCap = withNew.size() > MAX_CHANNELS
+    val evictP = withNew.fold(999, (acc, x) => if (x < acc) x else acc)
+    all {
+      keepCoreResources,
+      grpc_channels' = if (overCap) withNew.exclude(Set(evictP)) else withNew,
+      hs_pool_alive' = hs_pool_alive,
+      hs_threads' = hs_threads,
+      hs_queue' = hs_queue,
+      inbound_notifs' = inbound_notifs,
+    }
+  }
+
+  action enqueueHandshake: bool = all {
+    hs_pool_alive,
+    hs_queue < MAX_HS_QUEUE,
+    keepCoreResources,
+    grpc_channels' = grpc_channels,
+    hs_pool_alive' = hs_pool_alive,
+    hs_threads' = hs_threads,
+    hs_queue' = hs_queue + 1,
+    inbound_notifs' = inbound_notifs,
+  }
+
+  action completeHandshakeTask: bool = all {
+    hs_pool_alive,
+    hs_queue > 0,
+    keepCoreResources,
+    grpc_channels' = grpc_channels,
+    hs_pool_alive' = hs_pool_alive,
+    hs_threads' = hs_threads,
+    hs_queue' = hs_queue - 1,
+    inbound_notifs' = inbound_notifs,
+  }
+
+  action dropHandshakePool: bool = all {
+    hs_pool_alive,
+    keepCoreResources,
+    grpc_channels' = grpc_channels,
+    hs_pool_alive' = false,
+    hs_threads' = 0,
+    hs_queue' = 0,
+    inbound_notifs' = inbound_notifs,
+  }
+
+  action sendInboundNotif: bool = all {
+    inbound_notifs < MAX_NOTIFS,
+    keepCoreResources,
+    grpc_channels' = grpc_channels,
+    hs_pool_alive' = hs_pool_alive,
+    hs_threads' = hs_threads,
+    hs_queue' = hs_queue,
+    inbound_notifs' = inbound_notifs + 1,
+  }
+
+  action drainInboundNotifs: bool = all {
+    inbound_notifs > 0,
+    keepCoreResources,
+    grpc_channels' = grpc_channels,
+    hs_pool_alive' = hs_pool_alive,
+    hs_threads' = hs_threads,
+    hs_queue' = hs_queue,
+    inbound_notifs' = 0,
   }
 
   action step = any {
@@ -420,6 +547,13 @@ module resource_lifecycle {
       nondet sid = non_terminal_slices.oneOf()
       terminateSlice(sid)
     },
+    nondet p = PEER_PATHS.oneOf()
+    cacheGrpcChannel(p),
+    enqueueHandshake,
+    completeHandshakeTask,
+    dropHandshakePool,
+    sendInboundNotif,
+    drainInboundNotifs,
   }
 
   // =========================================================================
@@ -459,12 +593,27 @@ module resource_lifecycle {
     live_slices == ownedUnion and non_terminal_slices.subseteq(live_slices)
   }
 
+  // 6. Bounded gRPC channel pool
+  val inv_grpc_channels_bounded: bool = grpc_channels.size() <= MAX_CHANNELS
+
+  // 7. Bounded handshake thread pool with clean join on drop (zero detached threads)
+  val inv_handshake_pool_bounded_and_joined: bool = all {
+    hs_queue >= 0 and hs_queue <= MAX_HS_QUEUE,
+    if (hs_pool_alive) hs_threads == HS_POOL_THREADS else (hs_threads == 0 and hs_queue == 0),
+  }
+
+  // 8. Bounded inbound notification sync_channel
+  val inv_inbound_notifs_bounded: bool = inbound_notifs >= 0 and inbound_notifs <= MAX_NOTIFS
+
   val all_invariants: bool = all {
     inv_passive_qp_bijection_and_bound,
     inv_worker_lease_no_orphan_threads,
     inv_zero_leaked_dmabuf_fds,
     inv_segment_maps_bijection,
     inv_batch_slice_gc_no_leaks,
+    inv_grpc_channels_bounded,
+    inv_handshake_pool_bounded_and_joined,
+    inv_inbound_notifs_bounded,
   }
 
   // =========================================================================
