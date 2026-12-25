@@ -11,9 +11,11 @@
 //! - [`quota`]: Adaptive [`quota::DeviceQuota`] NIC load balancer.
 //! - [`topology`] & [`segment`]: Hardware topology, buffer descriptors, and
 //!   versioned [`segment::SegmentManager`].
-//! - [`memory`]: Local [`memory::MemorySpace`] abstraction decoupled from RDMA verbs.
+//! - [`memory`]: Local host & GPU [`memory::MemorySpace`] abstraction (including
+//!   DMA-BUF export and dynamic `libcuda.so.1` support via `cuda` feature).
 //! - [`backend`]: Pure RDMA verbs [`backend::RdmaBackend`] trait with a simulated
-//!   fabric backend and optional dynamic `libibverbs.so.1` loader (`ibverbs`).
+//!   fabric backend (with GDR/DMA-BUF simulation) and optional dynamic
+//!   `libibverbs.so.1` loader (`ibverbs`, including `ibv_reg_dmabuf_mr`).
 //! - [`control`]: Pluggable [`control::ControlPlane`] with both in-memory and
 //!   Tonic gRPC (HTTP/2 + Protobuf) implementations.
 //! - [`engine`]: Sharded, shared-nothing [`engine::TransferEngine`] driving

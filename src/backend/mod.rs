@@ -3,8 +3,10 @@ pub mod sim;
 #[cfg(feature = "ibverbs")]
 pub mod ibv;
 
-use crate::error::Result;
+use crate::error::{MagnumError, Result};
+use crate::memory::DmaBufInfo;
 use crate::segment::DeviceDesc;
+use crate::topology::MemType;
 use crate::types::{EndpointId, MrHandle, NicId, Notification, OpCode, Permission, SliceId};
 
 /// RDMA Work Completion status (subset of `ibv_wc_status`).
@@ -23,6 +25,28 @@ pub struct RdmaWorkCompletion {
     pub status: WcStatus,
 }
 
+/// Mechanism used to register a memory region with the RDMA HCA.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GdrRegistrationKind {
+    #[default]
+    Host,
+    /// Zero-copy GPUDirect RDMA via Linux DMA-BUF (`ibv_reg_dmabuf_mr`).
+    DmaBuf,
+    /// Zero-copy GPUDirect RDMA via peer-memory (`nvidia-peermem` + `ibv_reg_mr`).
+    PeerMem,
+}
+
+/// Parameters for registering a host or GPU memory region with an [`RdmaBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryRegSpec {
+    pub addr: u64,
+    pub length: u64,
+    pub perm: Permission,
+    pub mem_type: MemType,
+    pub device_id: usize,
+    pub dmabuf: Option<DmaBufInfo>,
+}
+
 /// Result of registering a local memory region across all local RDMA NICs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredMr {
@@ -31,6 +55,8 @@ pub struct RegisteredMr {
     pub length: u64,
     pub lkeys: Vec<u32>,
     pub rkeys: Vec<u32>,
+    pub mem_type: MemType,
+    pub gdr_kind: GdrRegistrationKind,
 }
 
 /// Concrete RDMA Work Request handed to [`RdmaBackend::post_rdma`].
@@ -60,8 +86,28 @@ pub struct RdmaWr {
 pub trait RdmaBackend: Send + Sync {
     fn devices(&self) -> Vec<DeviceDesc>;
 
-    /// Register a memory region across all local RDMA devices.
+    /// Register a host memory region across all local RDMA devices.
     fn register_memory(&self, addr: u64, length: u64, perm: Permission) -> Result<RegisteredMr>;
+
+    /// Whether this RDMA backend supports zero-copy GPUDirect RDMA (via DMA-BUF or peer-memory).
+    fn supports_gdr(&self) -> bool {
+        false
+    }
+
+    /// Whether this RDMA backend supports Linux DMA-BUF registration (`ibv_reg_dmabuf_mr`).
+    fn supports_dmabuf(&self) -> bool {
+        false
+    }
+
+    /// Register a host or GPU memory region using [`MemoryRegSpec`] (supports GDR/DMA-BUF).
+    fn register_memory_with_spec(&self, spec: &MemoryRegSpec) -> Result<RegisteredMr> {
+        if spec.mem_type.is_device() {
+            return Err(MagnumError::Transport(
+                "GPUDirect RDMA not supported by this RDMA backend".into(),
+            ));
+        }
+        self.register_memory(spec.addr, spec.length, spec.perm)
+    }
 
     /// Unregister a previously registered memory region.
     fn unregister_memory(&self, handle: MrHandle) -> Result<()>;

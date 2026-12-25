@@ -96,6 +96,86 @@ impl Topology {
         Self { nic_list, mem_list }
     }
 
+    /// Build a synthetic multi-GPU + multi-NIC topology modeling PCIe-switch and
+    /// NUMA affinity (`cuda:0..num_gpus` plus `cpu:0..num_numa`).
+    ///
+    /// Each GPU's tier-0 list contains the NIC(s) attached to the same PCIe switch,
+    /// tier-1 contains other NICs on the same NUMA node, and tier-2 contains cross-NUMA NICs.
+    pub fn synthetic_gpu(
+        num_gpus: usize,
+        nics_per_gpu: usize,
+        num_numa: usize,
+        bw_gbps: u64,
+    ) -> Self {
+        let num_gpus = num_gpus.max(1);
+        let nics_per_gpu = nics_per_gpu.max(1);
+        let num_numa = num_numa.max(1);
+        let total_nics = num_gpus * nics_per_gpu;
+
+        let mut nic_list = Vec::with_capacity(total_nics);
+        for g in 0..num_gpus {
+            let numa_node = (g * num_numa) / num_gpus;
+            for k in 0..nics_per_gpu {
+                let idx = g * nics_per_gpu + k;
+                nic_list.push(NicEntry {
+                    name: format!("mlx5_{idx}"),
+                    pci_bus_id: format!("0000:{:02x}:{:02x}.0", g + 1, k),
+                    nic_type: NicType::Rdma,
+                    numa_node,
+                    bw_gbps,
+                });
+            }
+        }
+
+        let mut mem_list = Vec::with_capacity(num_numa + num_gpus);
+
+        for numa in 0..num_numa {
+            let mut tier0 = Vec::new();
+            let mut tier2 = Vec::new();
+            for (idx, nic) in nic_list.iter().enumerate() {
+                if nic.numa_node == numa {
+                    tier0.push(NicId(idx));
+                } else {
+                    tier2.push(NicId(idx));
+                }
+            }
+            mem_list.push(MemEntry {
+                name: format!("cpu:{numa}"),
+                pci_bus_id: String::new(),
+                mem_type: MemType::Host,
+                numa_node: numa,
+                device_list: [tier0, Vec::new(), tier2],
+            });
+        }
+
+        for g in 0..num_gpus {
+            let numa_node = (g * num_numa) / num_gpus;
+            let switch_start = g * nics_per_gpu;
+            let switch_end = switch_start + nics_per_gpu;
+            let mut tier0 = Vec::new();
+            let mut tier1 = Vec::new();
+            let mut tier2 = Vec::new();
+            for (idx, nic) in nic_list.iter().enumerate() {
+                if idx >= switch_start && idx < switch_end {
+                    tier0.push(NicId(idx));
+                } else if nic.numa_node == numa_node {
+                    tier1.push(NicId(idx));
+                } else {
+                    tier2.push(NicId(idx));
+                }
+            }
+            mem_list.push(MemEntry {
+                name: format!("cuda:{g}"),
+                pci_bus_id: format!("0000:{:02x}:00.0", g + 1),
+                mem_type: MemType::Cuda,
+                numa_node,
+                device_list: [tier0, tier1, tier2],
+            });
+        }
+
+        Self { nic_list, mem_list }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.nic_list.is_empty() && self.mem_list.is_empty()
     }
@@ -175,5 +255,26 @@ pub fn parse_location(location: &str) -> (&str, Option<usize>) {
     match location.split_once(':') {
         Some((kind, idx)) => (kind, idx.parse::<usize>().ok()),
         None => (location, None),
+    }
+}
+
+/// Infer `(MemType, device_id)` from a location string (e.g. `"cuda:1"` -> `(MemType::Cuda, 1)`).
+pub fn location_mem_type(location: &str) -> (MemType, usize) {
+    let (kind, idx) = parse_location(location);
+    let dev = idx.unwrap_or(0);
+    let mem_type = match kind.to_ascii_lowercase().as_str() {
+        "cuda" | "gpu" => MemType::Cuda,
+        "rocm" | "hip" => MemType::Rocm,
+        "npu" | "ascend" => MemType::Ascend,
+        "cpu" | "host" | "*" | "" => MemType::Host,
+        _ => MemType::Unknown,
+    };
+    (mem_type, dev)
+}
+
+impl MemType {
+    /// Returns `true` for accelerator device memory (CUDA, ROCm, Ascend).
+    pub fn is_device(self) -> bool {
+        matches!(self, MemType::Cuda | MemType::Rocm | MemType::Ascend)
     }
 }

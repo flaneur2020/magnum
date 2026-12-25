@@ -71,6 +71,8 @@ message BufferDescMsg {
   repeated TransportType transports = 4;
   repeated uint32 rkeys = 5;
   bool internal = 6;
+  MemType mem_type = 7;
+  bool gdr_registered = 8;
 }
 
 message MemorySegmentDescMsg {

@@ -7,8 +7,10 @@ license = "Apache-2.0"
 
 [features]
 default = []
-# Enable dynamic libibverbs.so.1 loading via dlopen/dlsym
+# Enable dynamic libibverbs.so.1 loading via dlopen/dlsym (including ibv_reg_dmabuf_mr for GDR)
 ibverbs = ["dep:libc"]
+# Enable dynamic libcuda.so.1 loading via dlopen/dlsym (GPU VRAM + DMA-BUF export for GDR)
+cuda = ["dep:libc"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

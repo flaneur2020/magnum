@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MagnumError, Result};
-use crate::topology::Topology;
+use crate::topology::{MemType, Topology};
 use crate::types::{Location, NicId, SegmentId, TransportType, LOCAL_SEGMENT_ID};
 
 /// Describes an RDMA device exposed by a segment.
@@ -29,6 +29,16 @@ pub struct BufferDesc {
     #[serde(skip)]
     pub lkeys: Vec<u32>,
     pub internal: bool,
+    /// Backing memory domain (`Host`, `Cuda`, `Rocm`, `Ascend`).
+    #[serde(default = "default_host_mem_type")]
+    pub mem_type: MemType,
+    /// True if this device buffer is directly registered for zero-copy GPUDirect RDMA.
+    #[serde(default)]
+    pub gdr_registered: bool,
+}
+
+fn default_host_mem_type() -> MemType {
+    MemType::Host
 }
 
 impl BufferDesc {

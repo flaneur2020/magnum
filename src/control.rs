@@ -278,6 +278,8 @@ impl From<&SegmentDesc> for pb::SegmentDescMsg {
                     .collect(),
                 rkeys: b.rkeys.clone(),
                 internal: b.internal,
+                mem_type: pb::MemType::from(b.mem_type) as i32,
+                gdr_registered: b.gdr_registered,
             })
             .collect();
 
@@ -328,6 +330,10 @@ impl From<pb::SegmentDescMsg> for SegmentDesc {
                 rkeys: b.rkeys,
                 lkeys: Vec::new(),
                 internal: b.internal,
+                mem_type: pb::MemType::try_from(b.mem_type)
+                    .unwrap_or(pb::MemType::Host)
+                    .into(),
+                gdr_registered: b.gdr_registered,
             })
             .collect();
         let devices = mem

@@ -1,13 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::backend::{RdmaBackend, RdmaWorkCompletion, RdmaWr, RegisteredMr, WcStatus};
+use crate::backend::{
+    GdrRegistrationKind, MemoryRegSpec, RdmaBackend, RdmaWorkCompletion, RdmaWr, RegisteredMr,
+    WcStatus,
+};
 use crate::error::{MagnumError, Result};
 use crate::memory::{MemorySpace, SimMemorySpace};
 use crate::segment::DeviceDesc;
-use crate::topology::Topology;
+use crate::topology::{MemType, Topology};
 use crate::types::{EndpointId, MrHandle, NicId, Notification, OpCode, Permission};
+
+/// Observability counters for GPUDirect RDMA vs host RDMA activity on [`SimRdmaBackend`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SimGdrStats {
+    pub dmabuf_registrations: u64,
+    pub peermem_registrations: u64,
+    pub host_registrations: u64,
+    pub gdr_rdma_bytes: u64,
+    pub host_rdma_bytes: u64,
+}
 
 /// Shared simulated RDMA fabric connecting multiple in-process [`SimRdmaBackend`] nodes.
 pub struct SimRdmaFabric {
@@ -60,6 +73,13 @@ impl SimRdmaFabric {
             notifications: Mutex::new(VecDeque::new()),
             faults: Mutex::new(SimFaultConfig::default()),
             next_mr_handle: AtomicU64::new(1),
+            gdr_supported: AtomicBool::new(true),
+            dmabuf_supported: AtomicBool::new(true),
+            dmabuf_registrations: AtomicU64::new(0),
+            peermem_registrations: AtomicU64::new(0),
+            host_registrations: AtomicU64::new(0),
+            gdr_rdma_bytes: AtomicU64::new(0),
+            host_rdma_bytes: AtomicU64::new(0),
         });
 
         self.nodes
@@ -120,6 +140,13 @@ struct SimNodeState {
     notifications: Mutex<VecDeque<Notification>>,
     faults: Mutex<SimFaultConfig>,
     next_mr_handle: AtomicU64,
+    gdr_supported: AtomicBool,
+    dmabuf_supported: AtomicBool,
+    dmabuf_registrations: AtomicU64,
+    peermem_registrations: AtomicU64,
+    host_registrations: AtomicU64,
+    gdr_rdma_bytes: AtomicU64,
+    host_rdma_bytes: AtomicU64,
 }
 
 impl SimNodeState {
@@ -178,6 +205,27 @@ impl SimRdmaBackend {
     pub fn configure_faults<F: FnOnce(&mut SimFaultConfig)>(&self, f: F) {
         let mut guard = self.state.faults.lock().unwrap();
         f(&mut guard);
+    }
+
+    /// Configure simulated GPUDirect RDMA & Linux DMA-BUF capabilities on this node.
+    pub fn set_gdr_capabilities(&self, gdr_supported: bool, dmabuf_supported: bool) {
+        self.state
+            .gdr_supported
+            .store(gdr_supported, Ordering::SeqCst);
+        self.state
+            .dmabuf_supported
+            .store(dmabuf_supported, Ordering::SeqCst);
+    }
+
+    /// Snapshot GDR vs host registration and byte counters for verification.
+    pub fn gdr_stats(&self) -> SimGdrStats {
+        SimGdrStats {
+            dmabuf_registrations: self.state.dmabuf_registrations.load(Ordering::SeqCst),
+            peermem_registrations: self.state.peermem_registrations.load(Ordering::SeqCst),
+            host_registrations: self.state.host_registrations.load(Ordering::SeqCst),
+            gdr_rdma_bytes: self.state.gdr_rdma_bytes.load(Ordering::SeqCst),
+            host_rdma_bytes: self.state.host_rdma_bytes.load(Ordering::SeqCst),
+        }
     }
 
     /// Number of deferred in-flight WQEs waiting to be delivered (DST mode).
@@ -294,6 +342,18 @@ impl SimRdmaBackend {
         }
 
         let len = wr.length as usize;
+        let local_is_dev = self
+            .state
+            .memory
+            .mem_type_of(wr.source_addr, wr.length)
+            .map(MemType::is_device)
+            .unwrap_or(false);
+        let peer_is_dev = peer
+            .memory
+            .mem_type_of(wr.target_addr, wr.length)
+            .map(MemType::is_device)
+            .unwrap_or(false);
+
         match wr.opcode {
             OpCode::Write => {
                 let data = self.state.memory.copy_out(wr.source_addr, len)?;
@@ -303,6 +363,16 @@ impl SimRdmaBackend {
                 let data = peer.memory.copy_out(wr.target_addr, len)?;
                 self.state.memory.copy_in(wr.source_addr, &data)?;
             }
+        }
+
+        if local_is_dev || peer_is_dev {
+            self.state
+                .gdr_rdma_bytes
+                .fetch_add(wr.length, Ordering::SeqCst);
+        } else {
+            self.state
+                .host_rdma_bytes
+                .fetch_add(wr.length, Ordering::SeqCst);
         }
 
         self.state.push_cq(
@@ -321,22 +391,75 @@ impl RdmaBackend for SimRdmaBackend {
         self.state.devices.clone()
     }
 
-    fn register_memory(&self, addr: u64, length: u64, _perm: Permission) -> Result<RegisteredMr> {
-        if !self.state.memory.contains(addr, length) {
+    fn register_memory(&self, addr: u64, length: u64, perm: Permission) -> Result<RegisteredMr> {
+        let mem_type = self
+            .state
+            .memory
+            .mem_type_of(addr, length)
+            .unwrap_or(MemType::Host);
+        let device_id = self.state.memory.device_id_of(addr, length).unwrap_or(0);
+        self.register_memory_with_spec(&MemoryRegSpec {
+            addr,
+            length,
+            perm,
+            mem_type,
+            device_id,
+            dmabuf: None,
+        })
+    }
+
+    fn supports_gdr(&self) -> bool {
+        self.state.gdr_supported.load(Ordering::SeqCst)
+    }
+
+    fn supports_dmabuf(&self) -> bool {
+        self.state.dmabuf_supported.load(Ordering::SeqCst)
+    }
+
+    fn register_memory_with_spec(&self, spec: &MemoryRegSpec) -> Result<RegisteredMr> {
+        if !self.state.memory.contains(spec.addr, spec.length) {
             return Err(MagnumError::NotFound(format!(
-                "buffer out of bounds: addr={addr:#x}, length={length}"
+                "buffer out of bounds: addr={:#x}, length={}",
+                spec.addr, spec.length
             )));
         }
+
+        let gdr_kind = if spec.mem_type.is_device() {
+            if !self.supports_gdr() {
+                return Err(MagnumError::Transport(
+                    "GPUDirect RDMA not supported on this simulated HCA".into(),
+                ));
+            }
+            if self.supports_dmabuf() && spec.dmabuf.is_some() {
+                self.state
+                    .dmabuf_registrations
+                    .fetch_add(1, Ordering::SeqCst);
+                GdrRegistrationKind::DmaBuf
+            } else {
+                self.state
+                    .peermem_registrations
+                    .fetch_add(1, Ordering::SeqCst);
+                GdrRegistrationKind::PeerMem
+            }
+        } else {
+            self.state
+                .host_registrations
+                .fetch_add(1, Ordering::SeqCst);
+            GdrRegistrationKind::Host
+        };
+
         let num_devs = self.state.devices.len().max(1);
         let lkeys: Vec<u32> = (0..num_devs).map(|_| self.fabric.alloc_key()).collect();
         let rkeys: Vec<u32> = (0..num_devs).map(|_| self.fabric.alloc_key()).collect();
         let handle = MrHandle(self.state.next_mr_handle.fetch_add(1, Ordering::SeqCst));
         let mr = RegisteredMr {
             handle,
-            addr,
-            length,
+            addr: spec.addr,
+            length: spec.length,
             lkeys,
             rkeys,
+            mem_type: spec.mem_type,
+            gdr_kind,
         };
         self.state.mrs.write().unwrap().insert(handle, mr.clone());
         Ok(mr)

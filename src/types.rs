@@ -210,6 +210,19 @@ impl Default for WorkerParams {
     }
 }
 
+/// GPUDirect RDMA (GDR) operating mode for GPU memory buffers (`cuda:*`, `rocm:*`, `npu:*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GdrMode {
+    /// Prefer zero-copy GPUDirect RDMA (DMA-BUF if available, else peer-memory `ibv_reg_mr`);
+    /// automatically fall back to host bounce-buffer staging when GDR is unavailable.
+    #[default]
+    Auto,
+    /// Require zero-copy GPUDirect RDMA for GPU buffers; return an error if unavailable.
+    ForceDirect,
+    /// Disable GPUDirect RDMA; always stage GPU buffers through host memory.
+    Disabled,
+}
+
 /// Top-level RDMA transport configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdmaParams {
@@ -217,6 +230,8 @@ pub struct RdmaParams {
     pub endpoint: EndpointParams,
     pub workers: WorkerParams,
     pub allow_cross_numa: bool,
+    #[serde(default)]
+    pub gdr_mode: GdrMode,
 }
 
 impl Default for RdmaParams {
@@ -226,6 +241,7 @@ impl Default for RdmaParams {
             endpoint: EndpointParams::default(),
             workers: WorkerParams::default(),
             allow_cross_numa: true,
+            gdr_mode: GdrMode::Auto,
         }
     }
 }

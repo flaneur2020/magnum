@@ -2,11 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use magnum::backend::sim::{SimRdmaBackend, SimRdmaFabric};
+use magnum::backend::GdrRegistrationKind;
 use magnum::control::{ControlPlane, GrpcControlPlane, InMemoryControlPlane};
-use magnum::topology::Topology;
+use magnum::topology::{MemType, Topology};
 use magnum::{
-    MemoryOptions, NicId, Notification, OpCode, RdmaParams, TransferEngine, TransferRequest,
-    TransferStatus, VirtualClock,
+    GdrMode, MemoryOptions, NicId, Notification, OpCode, RdmaParams, TransferEngine,
+    TransferRequest, TransferStatus, VirtualClock,
 };
 
 fn make_two_node_cluster(
@@ -565,10 +566,325 @@ fn sharded_workers_isolate_progress_and_run_concurrently_over_grpc() {
     assert_eq!(node_a.active_resource_counts(), (0, 0, 0, 0));
 }
 
+#[test]
+fn gpu_direct_rdma_dmabuf_and_peermem_gpu_to_gpu_over_grpc() {
+    let fabric = SimRdmaFabric::new();
+    let cp_a = GrpcControlPlane::start("127.0.0.1:0").unwrap();
+    let cp_b = GrpcControlPlane::start("127.0.0.1:0").unwrap();
+    cp_a.register_peer_addr("gpu-b", cp_b.local_addr());
+    cp_b.register_peer_addr("gpu-a", cp_a.local_addr());
+
+    // 2 GPUs, 1 dedicated PCIe-switch NIC per GPU, 2 NUMA nodes
+    let topo_a = Topology::synthetic_gpu(2, 1, 2, 400);
+    let topo_b = Topology::synthetic_gpu(2, 1, 2, 400);
+    // Verify PCIe-switch affinity: cuda:0 prefers mlx5_0 first; cuda:1 prefers mlx5_1 first
+    assert_eq!(topo_a.preferred_nics("cuda:0", true)[0], NicId(0));
+    assert_eq!(topo_a.preferred_nics("cuda:1", true)[0], NicId(1));
+
+    let backend_a = fabric.attach_node("gpu-a", &topo_a);
+    let backend_b = fabric.attach_node("gpu-b", &topo_b);
+
+    let mut params = RdmaParams::default();
+    params.workers.block_size = 4096;
+    params.gdr_mode = GdrMode::ForceDirect;
+
+    let node_a = TransferEngine::with_system_clock(
+        "gpu-a",
+        "m-a",
+        cp_a.local_addr().to_string(),
+        topo_a,
+        params.clone(),
+        backend_a.memory_space(),
+        backend_a.clone(),
+        cp_a,
+    )
+    .unwrap();
+    let node_b = TransferEngine::with_system_clock(
+        "gpu-b",
+        "m-b",
+        cp_b.local_addr().to_string(),
+        topo_b,
+        params,
+        backend_b.memory_space(),
+        backend_b.clone(),
+        cp_b,
+    )
+    .unwrap();
+
+    let gpu_opts_0 = MemoryOptions {
+        location: "cuda:0".into(),
+        ..Default::default()
+    };
+    let gpu_opts_1 = MemoryOptions {
+        location: "cuda:1".into(),
+        ..Default::default()
+    };
+
+    // 1. DMA-BUF GDR registration on node_a cuda:0 and node_b cuda:1
+    let src_gpu = node_a.allocate_local_memory(16384, gpu_opts_0).unwrap();
+    let readback_gpu = node_a
+        .allocate_local_memory(16384, gpu_opts_1.clone())
+        .unwrap();
+    let dst_gpu = node_b.allocate_local_memory(16384, gpu_opts_1).unwrap();
+
+    assert_eq!(
+        node_a.buffer_gdr_kind(src_gpu),
+        Some(GdrRegistrationKind::DmaBuf)
+    );
+    assert_eq!(
+        node_b.buffer_gdr_kind(dst_gpu),
+        Some(GdrRegistrationKind::DmaBuf)
+    );
+
+    // 2. PeerMem fallback when DMA-BUF is disabled on HCA but GDR is supported
+    backend_a.set_gdr_capabilities(true, false);
+    let peermem_gpu = node_a
+        .allocate_local_memory(
+            8192,
+            MemoryOptions {
+                location: "cuda:0".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        node_a.buffer_gdr_kind(peermem_gpu),
+        Some(GdrRegistrationKind::PeerMem)
+    );
+    node_a.free_local_memory(peermem_gpu).unwrap();
+    backend_a.set_gdr_capabilities(true, true);
+
+    // Verify gRPC propagates mem_type = Cuda & gdr_registered = true
+    let seg_b = node_a.open_segment("gpu-b").unwrap();
+    let seg_b_desc = node_a.get_segment_desc(seg_b).unwrap();
+    let remote_buf = seg_b_desc.find_buffer(dst_gpu, 16384).unwrap();
+    assert_eq!(remote_buf.mem_type, MemType::Cuda);
+    assert!(remote_buf.gdr_registered);
+
+    // Zero-copy GPU-to-GPU RDMA Write + Read
+    let payload: Vec<u8> = (0..16384).map(|i| ((i * 29 + 5) & 0xff) as u8).collect();
+    node_a.write_local_buffer(src_gpu, 0, &payload).unwrap();
+
+    let w_batch = node_a.allocate_batch(2).unwrap();
+    node_a
+        .submit_transfer(
+            w_batch,
+            vec![TransferRequest {
+                opcode: OpCode::Write,
+                source_addr: src_gpu,
+                target_id: seg_b,
+                target_addr: dst_gpu,
+                length: 16384,
+            }],
+        )
+        .unwrap();
+    let st = node_a.wait_batch(w_batch, Duration::from_secs(5)).unwrap();
+    assert_eq!(st.status, TransferStatus::Completed);
+    assert_eq!(node_b.read_local_buffer(dst_gpu, 0, 16384).unwrap(), payload);
+    node_a.free_batch(w_batch).unwrap();
+
+    let r_batch = node_a.allocate_batch(2).unwrap();
+    node_a
+        .submit_transfer(
+            r_batch,
+            vec![TransferRequest {
+                opcode: OpCode::Read,
+                source_addr: readback_gpu,
+                target_id: seg_b,
+                target_addr: dst_gpu,
+                length: 16384,
+            }],
+        )
+        .unwrap();
+    let st = node_a.wait_batch(r_batch, Duration::from_secs(5)).unwrap();
+    assert_eq!(st.status, TransferStatus::Completed);
+    assert_eq!(
+        node_a.read_local_buffer(readback_gpu, 0, 16384).unwrap(),
+        payload
+    );
+    node_a.free_batch(r_batch).unwrap();
+
+    // Confirm zero-copy GDR bytes were transferred directly (not via host staging)
+    let stats_a = backend_a.gdr_stats();
+    assert!(stats_a.dmabuf_registrations >= 2);
+    assert_eq!(stats_a.peermem_registrations, 1);
+    assert_eq!(stats_a.gdr_rdma_bytes, 16384 * 2);
+    assert_eq!(stats_a.host_rdma_bytes, 0);
+
+    node_a.check_invariants().unwrap();
+    node_b.check_invariants().unwrap();
+}
+
+#[test]
+fn gpu_host_staging_fallback_and_force_direct_rejection() {
+    let fabric = SimRdmaFabric::new();
+    let control = InMemoryControlPlane::new();
+    let clock = Arc::new(VirtualClock::new(100));
+
+    let topo_a = Topology::synthetic_gpu(1, 2, 1, 200);
+    let topo_b = Topology::synthetic_gpu(1, 2, 1, 200);
+    let backend_a = fabric.attach_node("stage-a", &topo_a);
+    let backend_b = fabric.attach_node("stage-b", &topo_b);
+
+    // Disable GDR on node A to test GdrMode::Auto fallback to host bounce-buffer staging
+    backend_a.set_gdr_capabilities(false, false);
+
+    let mut params_a = RdmaParams::default();
+    params_a.workers.block_size = 4096;
+    params_a.gdr_mode = GdrMode::Auto;
+
+    let mut params_b = RdmaParams::default();
+    params_b.workers.block_size = 4096;
+    params_b.gdr_mode = GdrMode::Auto;
+
+    let node_a = TransferEngine::new(
+        "stage-a",
+        "m-a",
+        "sim://stage-a:9000",
+        topo_a.clone(),
+        params_a,
+        backend_a.memory_space(),
+        backend_a.clone(),
+        control.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+    let node_b = TransferEngine::new(
+        "stage-b",
+        "m-b",
+        "sim://stage-b:9000",
+        topo_b,
+        params_b,
+        backend_b.memory_space(),
+        backend_b.clone(),
+        control.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+
+    let gpu_opts = MemoryOptions {
+        location: "cuda:0".into(),
+        ..Default::default()
+    };
+    let host_opts = MemoryOptions {
+        location: "cpu:0".into(),
+        ..Default::default()
+    };
+
+    // Node A falls back to Host staging for GPU VRAM; Node B uses Host buffer
+    let gpu_src = node_a.allocate_local_memory(12288, gpu_opts.clone()).unwrap();
+    let gpu_readback = node_a.allocate_local_memory(12288, gpu_opts.clone()).unwrap();
+    let remote_host = node_b.allocate_local_memory(12288, host_opts).unwrap();
+
+    assert_eq!(
+        node_a.buffer_gdr_kind(gpu_src),
+        Some(GdrRegistrationKind::Host)
+    );
+
+    let payload: Vec<u8> = (0..12288).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
+    node_a.write_local_buffer(gpu_src, 0, &payload).unwrap();
+
+    let seg_b = node_a.open_segment("stage-b").unwrap();
+
+    // Staged Write: local GPU -> D2H -> host staging -> RDMA Write -> remote host
+    let w_batch = node_a.allocate_batch(1).unwrap();
+    node_a
+        .submit_transfer(
+            w_batch,
+            vec![TransferRequest {
+                opcode: OpCode::Write,
+                source_addr: gpu_src,
+                target_id: seg_b,
+                target_addr: remote_host,
+                length: 12288,
+            }],
+        )
+        .unwrap();
+    let st = node_a.wait_batch(w_batch, Duration::from_secs(2)).unwrap();
+    assert_eq!(st.status, TransferStatus::Completed);
+    assert_eq!(
+        node_b.read_local_buffer(remote_host, 0, 12288).unwrap(),
+        payload
+    );
+    node_a.free_batch(w_batch).unwrap();
+
+    // Staged Read: remote host -> RDMA Read -> host staging -> H2D -> local GPU
+    let r_batch = node_a.allocate_batch(1).unwrap();
+    node_a
+        .submit_transfer(
+            r_batch,
+            vec![TransferRequest {
+                opcode: OpCode::Read,
+                source_addr: gpu_readback,
+                target_id: seg_b,
+                target_addr: remote_host,
+                length: 12288,
+            }],
+        )
+        .unwrap();
+    let st = node_a.wait_batch(r_batch, Duration::from_secs(2)).unwrap();
+    assert_eq!(st.status, TransferStatus::Completed);
+    // H2D copy must be complete before Completed is observed
+    assert_eq!(
+        node_a.read_local_buffer(gpu_readback, 0, 12288).unwrap(),
+        payload
+    );
+    node_a.free_batch(r_batch).unwrap();
+
+    // Confirm transfers on node_a used host RDMA (staged), not direct GDR
+    let stats_a = backend_a.gdr_stats();
+    assert_eq!(stats_a.gdr_rdma_bytes, 0);
+    assert_eq!(stats_a.host_rdma_bytes, 12288 * 2);
+
+    // Cleanly frees both GPU VRAM and companion staging buffers
+    node_a.free_local_memory(gpu_src).unwrap();
+    node_a.free_local_memory(gpu_readback).unwrap();
+    node_a.check_invariants().unwrap();
+
+    // Verify ForceDirect rejects GPU allocation when backend does not support GDR
+    let strict_params = RdmaParams {
+        gdr_mode: GdrMode::ForceDirect,
+        ..Default::default()
+    };
+    let backend_strict = fabric.attach_node("strict-no-gdr", &topo_a);
+    backend_strict.set_gdr_capabilities(false, false);
+    let strict_engine = TransferEngine::new(
+        "strict-no-gdr",
+        "m-s",
+        "sim://strict-no-gdr:9000",
+        topo_a,
+        strict_params,
+        backend_strict.memory_space(),
+        backend_strict,
+        control,
+        clock,
+    )
+    .unwrap();
+    let err = strict_engine
+        .allocate_local_memory(4096, gpu_opts)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("GPUDirect RDMA"),
+        "unexpected error: {err}"
+    );
+}
+
 #[cfg(feature = "ibverbs")]
 #[test]
 fn ibv_dynamic_loader_smoke() {
     if let Ok(loader) = magnum::backend::ibv::IbvLoader::load() {
         let _devices = loader.list_device_names().unwrap();
+        let _dmabuf = loader.supports_dmabuf();
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_dynamic_loader_smoke() {
+    if let Ok(loader) = magnum::memory::cuda::CudaLoader::load() {
+        let count = loader.device_count().unwrap();
+        if count > 0 {
+            let _dmabuf = loader.device_supports_dmabuf(0);
+        }
     }
 }

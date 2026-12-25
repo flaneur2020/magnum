@@ -5,20 +5,23 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::backend::{RdmaBackend, RdmaWorkCompletion, RdmaWr, WcStatus};
+use crate::backend::{
+    GdrRegistrationKind, MemoryRegSpec, RdmaBackend, RdmaWorkCompletion, RdmaWr, WcStatus,
+};
 use crate::control::ControlPlane;
 use crate::error::{InvariantViolation, MagnumError, Result};
 use crate::memory::MemorySpace;
 use crate::protocol::itf::{ItfTrace, TraceRecorder};
 use crate::protocol::{
-    EndpointStatus, EngineAction, EngineEffect, ProtocolConfig, ProtocolMachine, StepOutcome,
+    EndpointStatus, EngineAction, EngineEffect, ProtocolConfig, ProtocolMachine, SliceState,
+    StepOutcome,
 };
 use crate::segment::{BootstrapDesc, BufferDesc, SegmentDesc, SegmentManager};
-use crate::topology::Topology;
+use crate::topology::{location_mem_type, MemType, Topology};
 use crate::types::{
-    BatchId, Clock, EndpointId, MemoryOptions, MrHandle, Notification, PostPath, RdmaParams,
-    SegmentId, SliceId, SystemClock, TaskStatus, TimestampNs, TransferRequest, TransportType,
-    LOCAL_SEGMENT_ID,
+    BatchId, Clock, EndpointId, GdrMode, MemoryOptions, MrHandle, Notification, OpCode, PostPath,
+    RdmaParams, SegmentId, SliceId, SystemClock, TaskStatus, TimestampNs, TransferRequest,
+    TransportType, LOCAL_SEGMENT_ID,
 };
 
 /// Bit layout for globally unique shard-tagged IDs (`BatchId`, backend `SliceId`, backend `EndpointId`).
@@ -117,6 +120,17 @@ struct RegisteredBufferMeta {
     handle: MrHandle,
     addr: u64,
     length: u64,
+    gdr_kind: GdrRegistrationKind,
+    /// Companion host bounce buffer allocated when a GPU buffer falls back from GDR to host staging.
+    staging_addr: Option<u64>,
+}
+
+/// Pending H2D copy for a staged RDMA Read slice into local GPU memory.
+#[derive(Debug, Clone, Copy)]
+struct StagedReadCopy {
+    staging_addr: u64,
+    gpu_addr: u64,
+    length: u64,
 }
 
 type HandshakeResult = (EndpointId, Result<()>);
@@ -143,6 +157,8 @@ struct ShardState {
     machine: ProtocolMachine,
     qp_rr: usize,
     recorder: Option<TraceRecorder>,
+    /// Per-shard pending H2D copies for staged GPU Read slices (drained strictly before `CompleteSliceOk`).
+    staged_reads: BTreeMap<SliceId, StagedReadCopy>,
 }
 
 impl EngineShard {
@@ -158,6 +174,7 @@ impl EngineShard {
                 machine,
                 qp_rr: 0,
                 recorder: None,
+                staged_reads: BTreeMap::new(),
             }),
             handshake_tx,
             handshake_rx: Mutex::new(handshake_rx),
@@ -540,12 +557,17 @@ impl TransferEngine {
     }
 
     // =========================================================================
-    // Memory management (delegated to `MemorySpace` + `RdmaBackend::register_memory`)
+    // Memory management (host + GPU VRAM, zero-copy GDR, and host-staging fallback)
     // =========================================================================
 
+    /// Allocate local host or GPU memory according to `options.location` (e.g. `"cpu:0"`, `"cuda:0"`)
+    /// and register it for RDMA / GPUDirect RDMA.
     pub fn allocate_local_memory(&self, size: usize, options: MemoryOptions) -> Result<u64> {
-        let addr = self.memory.allocate(size)?;
-        self.register_local_memory(addr, size as u64, options)?;
+        let addr = self.memory.allocate_at(size, &options.location)?;
+        if let Err(err) = self.register_local_memory(addr, size as u64, options) {
+            let _ = self.memory.free(addr);
+            return Err(err);
+        }
         Ok(addr)
     }
 
@@ -554,30 +576,188 @@ impl TransferEngine {
         self.memory.free(addr)
     }
 
+    /// Inspect how a registered local buffer at `addr` was registered with the RDMA HCA
+    /// (`Host`, `DmaBuf`, or `PeerMem`).
+    pub fn buffer_gdr_kind(&self, addr: u64) -> Option<GdrRegistrationKind> {
+        self.registered_mrs
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .map(|m| m.gdr_kind)
+    }
+
     pub fn register_local_memory(
         &self,
         addr: u64,
         length: u64,
         options: MemoryOptions,
     ) -> Result<()> {
-        let mr = self.backend.register_memory(addr, length, options.perm)?;
+        let (loc_mem_type, loc_dev_id) = location_mem_type(&options.location);
+        let mem_type = self
+            .memory
+            .mem_type_of(addr, length)
+            .unwrap_or(if loc_mem_type == MemType::Unknown {
+                MemType::Host
+            } else {
+                loc_mem_type
+            });
+        let device_id = self
+            .memory
+            .device_id_of(addr, length)
+            .unwrap_or(loc_dev_id);
+
+        if !mem_type.is_device() {
+            let mr = self.backend.register_memory_with_spec(&MemoryRegSpec {
+                addr,
+                length,
+                perm: options.perm,
+                mem_type: MemType::Host,
+                device_id,
+                dmabuf: None,
+            })?;
+            self.registered_mrs.lock().unwrap().insert(
+                addr,
+                RegisteredBufferMeta {
+                    handle: mr.handle,
+                    addr,
+                    length,
+                    gdr_kind: mr.gdr_kind,
+                    staging_addr: None,
+                },
+            );
+            self.segments.update_local(|desc| {
+                desc.memory.buffers.push(BufferDesc {
+                    addr,
+                    length,
+                    location: options.location.clone(),
+                    transports: vec![TransportType::Rdma],
+                    rkeys: mr.rkeys.clone(),
+                    lkeys: mr.lkeys.clone(),
+                    internal: options.internal,
+                    mem_type: MemType::Host,
+                    gdr_registered: false,
+                });
+            });
+            self.control
+                .publish_segment((*self.segments.local()).clone())?;
+            return Ok(());
+        }
+
+        // Device (GPU/NPU) buffer: attempt zero-copy GPUDirect RDMA according to `gdr_mode`
+        if self.params.gdr_mode != GdrMode::Disabled {
+            let direct_attempt = if self.backend.supports_gdr() {
+                let dmabuf = if self.backend.supports_dmabuf() {
+                    self.memory.export_dmabuf(addr, length)?
+                } else {
+                    None
+                };
+                let reg_res = self.backend.register_memory_with_spec(&MemoryRegSpec {
+                    addr,
+                    length,
+                    perm: options.perm,
+                    mem_type,
+                    device_id,
+                    dmabuf,
+                });
+                if let Some(db) = dmabuf {
+                    self.memory.close_dmabuf(db);
+                }
+                reg_res
+            } else {
+                Err(MagnumError::Transport(
+                    "GPUDirect RDMA not supported by RDMA backend".into(),
+                ))
+            };
+
+            match direct_attempt {
+                Ok(mr) => {
+                    self.registered_mrs.lock().unwrap().insert(
+                        addr,
+                        RegisteredBufferMeta {
+                            handle: mr.handle,
+                            addr,
+                            length,
+                            gdr_kind: mr.gdr_kind,
+                            staging_addr: None,
+                        },
+                    );
+                    self.segments.update_local(|desc| {
+                        desc.memory.buffers.push(BufferDesc {
+                            addr,
+                            length,
+                            location: options.location.clone(),
+                            transports: vec![TransportType::Rdma],
+                            rkeys: mr.rkeys.clone(),
+                            lkeys: mr.lkeys.clone(),
+                            internal: options.internal,
+                            mem_type,
+                            gdr_registered: true,
+                        });
+                    });
+                    self.control
+                        .publish_segment((*self.segments.local()).clone())?;
+                    return Ok(());
+                }
+                Err(err) if self.params.gdr_mode == GdrMode::ForceDirect => {
+                    return Err(err);
+                }
+                Err(_) => {
+                    // GdrMode::Auto: fall back transparently to host bounce-buffer staging
+                }
+            }
+        }
+
+        // Host bounce-buffer staging path (GdrMode::Disabled or GdrMode::Auto fallback)
+        let staging_addr = self.memory.allocate_at(length as usize, "cpu:0")?;
+        let mr = match self.backend.register_memory_with_spec(&MemoryRegSpec {
+            addr: staging_addr,
+            length,
+            perm: options.perm,
+            mem_type: MemType::Host,
+            device_id: 0,
+            dmabuf: None,
+        }) {
+            Ok(mr) => mr,
+            Err(err) => {
+                let _ = self.memory.free(staging_addr);
+                return Err(err);
+            }
+        };
+
         self.registered_mrs.lock().unwrap().insert(
             addr,
             RegisteredBufferMeta {
                 handle: mr.handle,
                 addr,
                 length,
+                gdr_kind: GdrRegistrationKind::Host,
+                staging_addr: Some(staging_addr),
             },
         );
         self.segments.update_local(|desc| {
+            // Public GPU descriptor (marked non-GDR so remote peers know direct RDMA is unsupported)
             desc.memory.buffers.push(BufferDesc {
                 addr,
                 length,
                 location: options.location.clone(),
                 transports: vec![TransportType::Rdma],
-                rkeys: mr.rkeys.clone(),
-                lkeys: mr.lkeys.clone(),
+                rkeys: Vec::new(),
+                lkeys: Vec::new(),
                 internal: options.internal,
+                mem_type,
+                gdr_registered: false,
+            });
+            // Internal host staging descriptor carrying the registered RDMA lkeys
+            desc.memory.buffers.push(BufferDesc {
+                addr: staging_addr,
+                length,
+                location: "cpu:0".to_string(),
+                transports: vec![TransportType::Rdma],
+                rkeys: Vec::new(),
+                lkeys: mr.lkeys.clone(),
+                internal: true,
+                mem_type: MemType::Host,
+                gdr_registered: false,
             });
         });
         self.control
@@ -597,10 +777,36 @@ impl TransferEngine {
             desc.memory
                 .buffers
                 .retain(|b| !(b.addr == meta.addr && b.length == meta.length));
+            if let Some(staging) = meta.staging_addr {
+                desc.memory
+                    .buffers
+                    .retain(|b| !(b.addr == staging && b.length == meta.length));
+            }
         });
+        if let Some(staging) = meta.staging_addr {
+            let _ = self.memory.free(staging);
+        }
         self.control
             .publish_segment((*self.segments.local()).clone())?;
         Ok(())
+    }
+
+    fn lookup_staging_mapping(&self, addr: u64, length: u64) -> Option<u64> {
+        let mrs = self.registered_mrs.lock().unwrap();
+        for meta in mrs.values() {
+            if let Some(staging_base) = meta.staging_addr {
+                if addr >= meta.addr
+                    && addr
+                        .checked_add(length)
+                        .map(|e| e <= meta.addr + meta.length)
+                        .unwrap_or(false)
+                {
+                    let offset = addr - meta.addr;
+                    return Some(staging_base + offset);
+                }
+            }
+        }
+        None
     }
 
     pub fn write_local_buffer(&self, addr: u64, offset: usize, data: &[u8]) -> Result<()> {
@@ -701,7 +907,11 @@ impl TransferEngine {
         let (shard, local_batch) = self.resolve_batch(batch_id)?;
 
         let local_seg = self.segments.local();
-        for req in &requests {
+        let mut effective_requests = Vec::with_capacity(requests.len());
+        // Tracks `(staging_base, gpu_base, length)` for staged Read requests
+        let mut staged_read_ranges: Vec<(u64, u64, u64)> = Vec::new();
+
+        for mut req in requests {
             if req.length > 0 && local_seg.find_buffer(req.source_addr, req.length).is_none() {
                 return Err(MagnumError::NotFound(format!(
                     "local buffer out of bounds: addr={:#x}, length={}",
@@ -709,26 +919,84 @@ impl TransferEngine {
                 )));
             }
             let target_seg = self.segments.get(req.target_id)?;
-            if req.length > 0 && target_seg.find_buffer(req.target_addr, req.length).is_none() {
-                return Err(MagnumError::NotFound(format!(
-                    "remote buffer out of bounds: addr={:#x}, length={}",
-                    req.target_addr, req.length
-                )));
+            if req.length > 0 {
+                let Some(remote_buf) = target_seg.find_buffer(req.target_addr, req.length) else {
+                    return Err(MagnumError::NotFound(format!(
+                        "remote buffer out of bounds: addr={:#x}, length={}",
+                        req.target_addr, req.length
+                    )));
+                };
+                if remote_buf.mem_type.is_device() && !remote_buf.gdr_registered {
+                    return Err(MagnumError::Transport(format!(
+                        "remote GPU buffer at {:#x} ({}) is not GDR-registered",
+                        req.target_addr, remote_buf.location
+                    )));
+                }
             }
+
+            if req.length > 0 {
+                if let Some(staged_src) = self.lookup_staging_mapping(req.source_addr, req.length) {
+                    let gpu_addr = req.source_addr;
+                    match req.opcode {
+                        OpCode::Write => {
+                            // D2H copy into host bounce buffer before posting RDMA Write
+                            let bytes = self.memory.read(gpu_addr, 0, req.length as usize)?;
+                            self.memory.write(staged_src, 0, &bytes)?;
+                        }
+                        OpCode::Read => {
+                            staged_read_ranges.push((staged_src, gpu_addr, req.length));
+                        }
+                    }
+                    req.source_addr = staged_src;
+                }
+            }
+            effective_requests.push(req);
         }
 
         let now_ns = self.clock.now_ns();
         let outcome = {
             let mut st = shard.state.lock().unwrap();
-            EngineShard::apply_action(
+            let before_next_slice = st.machine.state().next_slice_id;
+            let outcome = EngineShard::apply_action(
                 &mut st,
                 EngineAction::SubmitTransfer {
                     batch_id: local_batch,
-                    requests,
+                    requests: effective_requests,
                     notification,
                     now_ns,
                 },
-            )?
+            )?;
+
+            if !staged_read_ranges.is_empty() {
+                let after_next_slice = st.machine.state().next_slice_id;
+                let mut new_staged = Vec::new();
+                for sid_raw in before_next_slice..after_next_slice {
+                    let sid = SliceId(sid_raw);
+                    if let Some(slice) = st.machine.state().slices.get(&sid) {
+                        for &(stage_base, gpu_base, range_len) in &staged_read_ranges {
+                            if slice.source_addr >= stage_base
+                                && slice.source_addr + slice.length <= stage_base + range_len
+                            {
+                                let off = slice.source_addr - stage_base;
+                                new_staged.push((
+                                    sid,
+                                    StagedReadCopy {
+                                        staging_addr: slice.source_addr,
+                                        gpu_addr: gpu_base + off,
+                                        length: slice.length,
+                                    },
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (sid, copy) in new_staged {
+                    st.staged_reads.insert(sid, copy);
+                }
+            }
+
+            outcome
         };
         self.execute_effects(shard, outcome.effects)?;
         Ok(())
@@ -822,7 +1090,17 @@ impl TransferEngine {
             did_work = true;
             let outcome = {
                 let mut st = shard.state.lock().unwrap();
-                EngineShard::apply_action(&mut st, EngineAction::TimeoutSlice { slice_id, now_ns })?
+                let outcome = EngineShard::apply_action(
+                    &mut st,
+                    EngineAction::TimeoutSlice { slice_id, now_ns },
+                )?;
+                if matches!(
+                    st.machine.state().slices.get(&slice_id).map(|s| s.state),
+                    Some(SliceState::Failed | SliceState::Timeout | SliceState::Canceled)
+                ) {
+                    st.staged_reads.remove(&slice_id);
+                }
+                outcome
             };
             self.execute_effects(shard, outcome.effects)?;
         }
@@ -833,6 +1111,20 @@ impl TransferEngine {
             did_work = true;
             let (_, local_slice_raw) = decode_sharded_id(wc.slice_id.0);
             let local_slice_id = SliceId(local_slice_raw);
+
+            // For staged GPU Reads, perform the H2D copy strictly BEFORE marking the
+            // slice Completed so callers observing Completed immediately see the bytes in VRAM.
+            if wc.status == WcStatus::Success {
+                let copy_opt = {
+                    let mut st = shard.state.lock().unwrap();
+                    st.staged_reads.remove(&local_slice_id)
+                };
+                if let Some(copy) = copy_opt {
+                    let bytes = self.memory.read(copy.staging_addr, 0, copy.length as usize)?;
+                    self.memory.write(copy.gpu_addr, 0, &bytes)?;
+                }
+            }
+
             let action = match wc.status {
                 WcStatus::Success => EngineAction::CompleteSliceOk {
                     slice_id: local_slice_id,
@@ -853,7 +1145,18 @@ impl TransferEngine {
             };
             let outcome = {
                 let mut st = shard.state.lock().unwrap();
-                EngineShard::apply_action(&mut st, action)?
+                let outcome = EngineShard::apply_action(&mut st, action)?;
+                if matches!(
+                    st.machine
+                        .state()
+                        .slices
+                        .get(&local_slice_id)
+                        .map(|s| s.state),
+                    Some(SliceState::Failed | SliceState::Timeout | SliceState::Canceled)
+                ) {
+                    st.staged_reads.remove(&local_slice_id);
+                }
+                outcome
             };
             self.execute_effects(shard, outcome.effects)?;
         }
