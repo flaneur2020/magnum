@@ -12,10 +12,8 @@ pub struct DeviceQuotaEntry {
     pub bw_gbps: f64,
     pub numa_node: usize,
     pub active_bytes: u64,
-    /// Smoothed fixed latency overhead (seconds).
+    /// Smoothed fixed latency overhead (seconds) learned via EWMA.
     pub beta0: f64,
-    /// Effective bandwidth correction factor.
-    pub beta1: f64,
 }
 
 impl DeviceQuotaEntry {
@@ -26,7 +24,6 @@ impl DeviceQuotaEntry {
             numa_node: 0,
             active_bytes: 0,
             beta0: 0.0,
-            beta1: 1.0,
         }
     }
 }
@@ -39,7 +36,6 @@ impl DeviceQuotaEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceQuota {
     pub devices: BTreeMap<NicId, DeviceQuotaEntry>,
-    pub allow_cross_numa: bool,
     pub alpha: f64,
 }
 
@@ -47,42 +43,37 @@ impl Default for DeviceQuota {
     fn default() -> Self {
         Self {
             devices: BTreeMap::new(),
-            allow_cross_numa: true,
             alpha: 0.05,
         }
     }
 }
 
 impl DeviceQuota {
-    pub fn from_topology(topology: &Topology, allow_cross_numa: bool) -> Self {
-        let mut q = Self {
-            devices: BTreeMap::new(),
-            allow_cross_numa,
-            alpha: 0.05,
-        };
+    pub fn from_topology(topology: &Topology) -> Self {
+        let mut q = Self::default();
         q.load_topology(topology);
         q
     }
 
+    /// Merge NIC metadata from `topology` while preserving live `active_bytes`
+    /// and learned EWMA latency `beta0` for already-known NICs.
     pub fn load_topology(&mut self, topology: &Topology) {
         for nic_id in topology.rdma_nic_ids() {
             if let Some(entry) = topology.get_nic(nic_id) {
-                let active_bytes = self
-                    .devices
-                    .get(&nic_id)
-                    .map(|d| d.active_bytes)
-                    .unwrap_or(0);
-                self.devices.insert(
-                    nic_id,
-                    DeviceQuotaEntry {
+                let bw_gbps = entry.bw_gbps.max(1) as f64;
+                self.devices
+                    .entry(nic_id)
+                    .and_modify(|existing| {
+                        existing.bw_gbps = bw_gbps;
+                        existing.numa_node = entry.numa_node;
+                    })
+                    .or_insert(DeviceQuotaEntry {
                         nic_id,
-                        bw_gbps: entry.bw_gbps.max(1) as f64,
+                        bw_gbps,
                         numa_node: entry.numa_node,
-                        active_bytes,
+                        active_bytes: 0,
                         beta0: 0.0,
-                        beta1: 1.0,
-                    },
-                );
+                    });
             }
         }
     }
@@ -92,7 +83,7 @@ impl DeviceQuota {
         let d = self.devices.get(&nic)?;
         let bytes_per_sec = (d.bw_gbps * 1e9) / 8.0;
         let queued = d.active_bytes.saturating_add(length) as f64;
-        Some(d.beta0 + (queued / bytes_per_sec) * d.beta1)
+        Some(d.beta0 + queued / bytes_per_sec)
     }
 
     /// Pure read-only NIC selection: chooses the candidate NIC with lowest predicted time.
@@ -118,7 +109,7 @@ impl DeviceQuota {
     }
 
     /// Credit `length` active bytes on `nic` when a slice leaves `Inflight`,
-    /// updating smoothed latency if `observed_sec` is provided.
+    /// updating smoothed latency `beta0` if `observed_sec` is provided.
     pub fn credit(&mut self, nic: NicId, length: u64, observed_sec: Option<f64>) {
         if let Some(d) = self.devices.get_mut(&nic) {
             d.active_bytes = d.active_bytes.saturating_sub(length);
@@ -143,9 +134,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quota_balances_across_nics() {
+    fn quota_balances_across_nics_and_preserves_learned_beta0() {
         let topo = Topology::synthetic(2, 1, 100);
-        let mut q = DeviceQuota::from_topology(&topo, true);
+        let mut q = DeviceQuota::from_topology(&topo);
         let cands = vec![NicId(0), NicId(1)];
 
         let first = q.choose_best(65536, &cands).unwrap();
@@ -153,8 +144,16 @@ mod tests {
         let second = q.choose_best(65536, &cands).unwrap();
         q.debit(second, 65536);
         assert_ne!(first, second);
-        q.credit(first, 65536, Some(0.0001));
+        q.credit(first, 65536, Some(0.0005));
         assert_eq!(q.active_bytes(first), 0);
+        assert_eq!(q.active_bytes(second), 65536);
+
+        let learned_beta0 = q.devices[&first].beta0;
+        assert!(learned_beta0 > 0.0);
+
+        // Reloading topology (e.g. when a new peer opens) must preserve learned beta0 and active_bytes
+        q.load_topology(&topo);
+        assert_eq!(q.devices[&first].beta0, learned_beta0);
         assert_eq!(q.active_bytes(second), 65536);
     }
 }

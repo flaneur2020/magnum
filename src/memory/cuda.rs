@@ -133,17 +133,26 @@ impl CudaLoader {
 }
 
 enum CudaOrHostAlloc {
-    Host(Box<[u8]>),
+    Host { buf: Box<[u8]>, logical_len: usize },
     Cuda { device_id: usize, len: usize },
 }
 
 impl CudaOrHostAlloc {
     fn len_u64(&self) -> u64 {
         match self {
-            CudaOrHostAlloc::Host(b) => b.len() as u64,
+            CudaOrHostAlloc::Host { logical_len, .. } => *logical_len as u64,
             CudaOrHostAlloc::Cuda { len, .. } => *len as u64,
         }
     }
+}
+
+/// Lifetime-bound handle proving that `allocs` is read-locked for the entire
+/// duration of a raw-pointer CUDA or host memory operation, preventing concurrent
+/// [`CudaMemorySpace::free`] from causing a use-after-free.
+struct PinnedCopyLock<'a> {
+    _guard: std::sync::RwLockReadGuard<'a, BTreeMap<u64, CudaOrHostAlloc>>,
+    src_dev: Option<usize>,
+    dst_dev: Option<usize>,
 }
 
 struct RawCtx(*mut c_void);
@@ -201,10 +210,13 @@ impl CudaMemorySpace {
     fn alloc_host(&self, size: usize) -> Result<u64> {
         let buf = vec![0u8; size.max(1)].into_boxed_slice();
         let addr = buf.as_ptr() as u64;
-        self.allocs
-            .write()
-            .unwrap()
-            .insert(addr, CudaOrHostAlloc::Host(buf));
+        self.allocs.write().unwrap().insert(
+            addr,
+            CudaOrHostAlloc::Host {
+                buf,
+                logical_len: size,
+            },
+        );
         Ok(addr)
     }
 
@@ -231,6 +243,40 @@ impl CudaMemorySpace {
             .unwrap()
             .insert(dptr, CudaOrHostAlloc::Cuda { device_id, len: size });
         Ok(dptr)
+    }
+    /// Validate both `[src_addr, src_addr + len)` and `[dst_addr, dst_addr + len)`
+    /// while returning a lifetime-bound [`PinnedCopyLock`] that keeps `allocs` read-locked
+    /// until the copy completes.
+    fn pin_copy_regions(&self, src_addr: u64, dst_addr: u64, len: usize) -> Result<PinnedCopyLock<'_>> {
+        let len_u64 = len as u64;
+        let guard = self.allocs.read().unwrap();
+        let (_, src_entry) =
+            find_containing_entry(&guard, src_addr, len_u64, CudaOrHostAlloc::len_u64)
+                .ok_or_else(|| {
+                    MagnumError::NotFound(format!(
+                        "source buffer out of bounds: addr={src_addr:#x}, len={len}"
+                    ))
+                })?;
+        let (_, dst_entry) =
+            find_containing_entry(&guard, dst_addr, len_u64, CudaOrHostAlloc::len_u64)
+                .ok_or_else(|| {
+                    MagnumError::NotFound(format!(
+                        "destination buffer out of bounds: addr={dst_addr:#x}, len={len}"
+                    ))
+                })?;
+        let src_dev = match src_entry {
+            CudaOrHostAlloc::Cuda { device_id, .. } => Some(*device_id),
+            CudaOrHostAlloc::Host { .. } => None,
+        };
+        let dst_dev = match dst_entry {
+            CudaOrHostAlloc::Cuda { device_id, .. } => Some(*device_id),
+            CudaOrHostAlloc::Host { .. } => None,
+        };
+        Ok(PinnedCopyLock {
+            _guard: guard,
+            src_dev,
+            dst_dev,
+        })
     }
 }
 
@@ -288,6 +334,31 @@ impl MemorySpace for CudaMemorySpace {
     fn write(&self, addr: u64, offset: usize, data: &[u8]) -> Result<()> {
         let target = addr + offset as u64;
         let len = data.len();
+        // Fast path for CUDA device writes: hold `allocs.read()` across `cuMemcpyHtoD_v2`
+        // so concurrent `free()` cannot UAF the device pointer (lock order: allocs -> contexts).
+        {
+            let allocs = self.allocs.read().unwrap();
+            let Some((_, entry)) =
+                find_containing_entry(&allocs, target, len as u64, CudaOrHostAlloc::len_u64)
+            else {
+                return Err(MagnumError::NotFound(format!(
+                    "buffer out of bounds: addr={target:#x}, len={len}"
+                )));
+            };
+            if let CudaOrHostAlloc::Cuda { device_id, .. } = entry {
+                self.set_device_ctx(*device_id)?;
+                let rc = unsafe {
+                    (self.loader.cu_memcpy_htod)(target, data.as_ptr() as *const c_void, len)
+                };
+                if rc != CUDA_SUCCESS {
+                    return Err(MagnumError::Transport(format!(
+                        "cuMemcpyHtoD_v2 failed: {rc}"
+                    )));
+                }
+                return Ok(());
+            }
+        }
+
         let mut allocs = self.allocs.write().unwrap();
         let Some((base, entry)) =
             find_containing_entry_mut(&mut allocs, target, len as u64, CudaOrHostAlloc::len_u64)
@@ -297,25 +368,12 @@ impl MemorySpace for CudaMemorySpace {
             )));
         };
         match entry {
-            CudaOrHostAlloc::Host(buf) => {
+            CudaOrHostAlloc::Host { buf, .. } => {
                 let off = (target - base) as usize;
                 buf[off..off + len].copy_from_slice(data);
                 Ok(())
             }
-            CudaOrHostAlloc::Cuda { device_id, .. } => {
-                let dev = *device_id;
-                drop(allocs);
-                self.set_device_ctx(dev)?;
-                let rc = unsafe {
-                    (self.loader.cu_memcpy_htod)(target, data.as_ptr() as *const c_void, len)
-                };
-                if rc != CUDA_SUCCESS {
-                    return Err(MagnumError::Transport(format!(
-                        "cuMemcpyHtoD_v2 failed: {rc}"
-                    )));
-                }
-                Ok(())
-            }
+            CudaOrHostAlloc::Cuda { .. } => unreachable!("handled under read lock"),
         }
     }
 
@@ -330,14 +388,13 @@ impl MemorySpace for CudaMemorySpace {
             )));
         };
         match entry {
-            CudaOrHostAlloc::Host(buf) => {
+            CudaOrHostAlloc::Host { buf, .. } => {
                 let off = (target - base) as usize;
                 Ok(buf[off..off + len].to_vec())
             }
             CudaOrHostAlloc::Cuda { device_id, .. } => {
-                let dev = *device_id;
-                drop(allocs);
-                self.set_device_ctx(dev)?;
+                // Keep `allocs` read-locked across `cuMemcpyDtoH_v2` to prevent concurrent `free()` UAF.
+                self.set_device_ctx(*device_id)?;
                 let mut out = vec![0u8; len];
                 let rc = unsafe {
                     (self.loader.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, target, len)
@@ -352,60 +409,38 @@ impl MemorySpace for CudaMemorySpace {
         }
     }
 
-    /// Direct D2H / H2D / D2D copy without intermediate heap allocations.
+    /// Direct D2H / H2D / D2D / H2H copy without intermediate heap allocations.
+    ///
+    /// Holds [`PinnedCopyLock`] (`allocs.read()`) for the entire copy duration so
+    /// concurrent `free()` cannot invalidate either buffer pointer.
     fn copy_between(&self, src_addr: u64, dst_addr: u64, len: usize) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
-        let len_u64 = len as u64;
-        let (src_dev, dst_dev) = {
-            let allocs = self.allocs.read().unwrap();
-            let (_, src_entry) =
-                find_containing_entry(&allocs, src_addr, len_u64, CudaOrHostAlloc::len_u64)
-                    .ok_or_else(|| {
-                        MagnumError::NotFound(format!(
-                            "source buffer out of bounds: addr={src_addr:#x}, len={len}"
-                        ))
-                    })?;
-            let (_, dst_entry) =
-                find_containing_entry(&allocs, dst_addr, len_u64, CudaOrHostAlloc::len_u64)
-                    .ok_or_else(|| {
-                        MagnumError::NotFound(format!(
-                            "destination buffer out of bounds: addr={dst_addr:#x}, len={len}"
-                        ))
-                    })?;
-            let s = match src_entry {
-                CudaOrHostAlloc::Cuda { device_id, .. } => Some(*device_id),
-                CudaOrHostAlloc::Host(_) => None,
-            };
-            let d = match dst_entry {
-                CudaOrHostAlloc::Cuda { device_id, .. } => Some(*device_id),
-                CudaOrHostAlloc::Host(_) => None,
-            };
-            (s, d)
-        };
+        let pinned = self.pin_copy_regions(src_addr, dst_addr, len)?;
 
-        match (src_dev, dst_dev) {
+        match (pinned.src_dev, pinned.dst_dev) {
             (Some(dev), None) => {
-                // Direct D2H into registered host buffer
                 self.set_device_ctx(dev)?;
-                let rc = unsafe { (self.loader.cu_memcpy_dtoh)(dst_addr as *mut c_void, src_addr, len) };
+                let rc = unsafe {
+                    (self.loader.cu_memcpy_dtoh)(dst_addr as *mut c_void, src_addr, len)
+                };
                 if rc != CUDA_SUCCESS {
                     return Err(MagnumError::Transport(format!("cuMemcpyDtoH_v2 failed: {rc}")));
                 }
                 Ok(())
             }
             (None, Some(dev)) => {
-                // Direct H2D from registered host buffer
                 self.set_device_ctx(dev)?;
-                let rc = unsafe { (self.loader.cu_memcpy_htod)(dst_addr, src_addr as *const c_void, len) };
+                let rc = unsafe {
+                    (self.loader.cu_memcpy_htod)(dst_addr, src_addr as *const c_void, len)
+                };
                 if rc != CUDA_SUCCESS {
                     return Err(MagnumError::Transport(format!("cuMemcpyHtoD_v2 failed: {rc}")));
                 }
                 Ok(())
             }
             (Some(dev), Some(_)) => {
-                // Direct D2D copy
                 self.set_device_ctx(dev)?;
                 let rc = unsafe { (self.loader.cu_memcpy_dtod)(dst_addr, src_addr, len) };
                 if rc != CUDA_SUCCESS {
@@ -414,7 +449,6 @@ impl MemorySpace for CudaMemorySpace {
                 Ok(())
             }
             (None, None) => {
-                // Host-to-host copy directly between valid pinned buffers
                 unsafe {
                     std::ptr::copy(src_addr as *const u8, dst_addr as *mut u8, len);
                 }
@@ -431,7 +465,7 @@ impl MemorySpace for CudaMemorySpace {
     fn mem_type_of(&self, addr: u64, len: u64) -> Option<MemType> {
         let allocs = self.allocs.read().unwrap();
         find_containing_entry(&allocs, addr, len, CudaOrHostAlloc::len_u64).map(|(_, e)| match e {
-            CudaOrHostAlloc::Host(_) => MemType::Host,
+            CudaOrHostAlloc::Host { .. } => MemType::Host,
             CudaOrHostAlloc::Cuda { .. } => MemType::Cuda,
         })
     }
@@ -439,7 +473,7 @@ impl MemorySpace for CudaMemorySpace {
     fn device_id_of(&self, addr: u64, len: u64) -> Option<usize> {
         let allocs = self.allocs.read().unwrap();
         find_containing_entry(&allocs, addr, len, CudaOrHostAlloc::len_u64).map(|(_, e)| match e {
-            CudaOrHostAlloc::Host(_) => 0,
+            CudaOrHostAlloc::Host { .. } => 0,
             CudaOrHostAlloc::Cuda { device_id, .. } => *device_id,
         })
     }
@@ -448,22 +482,16 @@ impl MemorySpace for CudaMemorySpace {
         let Some(export_fn) = self.loader.cu_mem_get_handle_for_address_range else {
             return Ok(None);
         };
-        let dev_opt = {
-            let allocs = self.allocs.read().unwrap();
-            find_containing_entry(&allocs, addr, len, CudaOrHostAlloc::len_u64).and_then(|(_, e)| {
-                match e {
-                    CudaOrHostAlloc::Cuda { device_id, .. } => Some(*device_id),
-                    CudaOrHostAlloc::Host(_) => None,
-                }
-            })
-        };
-        let Some(device_id) = dev_opt else {
+        let allocs = self.allocs.read().unwrap();
+        let Some((_, CudaOrHostAlloc::Cuda { device_id, .. })) =
+            find_containing_entry(&allocs, addr, len, CudaOrHostAlloc::len_u64)
+        else {
             return Ok(None);
         };
-        if !self.loader.device_supports_dmabuf(device_id) {
+        if !self.loader.device_supports_dmabuf(*device_id) {
             return Ok(None);
         }
-        self.set_device_ctx(device_id)?;
+        self.set_device_ctx(*device_id)?;
         let mut fd: c_int = -1;
         let rc = unsafe {
             export_fn(

@@ -507,7 +507,12 @@ fn sharded_workers_isolate_progress_and_run_concurrently_over_grpc() {
     );
 
     // Now start dedicated background worker threads (1 per shard)
-    let workers = node_a.start_workers();
+    let workers = node_a.start_workers().unwrap();
+    // Exclusive worker lease: a second concurrent start_workers() must be rejected as Busy
+    assert!(matches!(
+        node_a.start_workers(),
+        Err(magnum::MagnumError::Busy(_))
+    ));
 
     let st1 = node_a.wait_batch(b1, Duration::from_secs(5)).unwrap();
     assert_eq!(st1.status, TransferStatus::Completed);
@@ -563,6 +568,9 @@ fn sharded_workers_isolate_progress_and_run_concurrently_over_grpc() {
     assert!(workers.last_error().is_none());
 
     workers.stop();
+    // Once stopped, a fresh exclusive worker lease can be acquired cleanly
+    let restarted = node_a.start_workers().unwrap();
+    restarted.stop();
     node_a.check_invariants().unwrap();
     node_b.check_invariants().unwrap();
     assert!(node_a.active_resource_counts().is_quiescent());
@@ -937,6 +945,22 @@ fn numa_local_gpu_staging_and_resilient_h2d_error_cleanup() {
         .unwrap();
     assert_eq!(node_a.buffer_staging_location(gpu0).as_deref(), Some("cpu:0"));
     assert_eq!(node_a.buffer_staging_location(gpu1).as_deref(), Some("cpu:1"));
+
+    // Verify duplicate / overlapping memory registration is rejected without leaking MRs
+    let dup_err = node_a
+        .register_local_memory(gpu0, 4096, MemoryOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(dup_err, magnum::MagnumError::InvalidState(_)),
+        "expected duplicate registration error, got {dup_err:?}"
+    );
+    let overlap_err = node_a
+        .register_local_memory(gpu0 + 1024, 2048, MemoryOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(overlap_err, magnum::MagnumError::InvalidState(_)),
+        "expected overlapping registration error, got {overlap_err:?}"
+    );
 
     // Verify fault-resilient draining: if a staged Read's GPU buffer is freed mid-flight
     // so the H2D copy fails, poll_once must NOT wedge the slice in Inflight or leak quota.

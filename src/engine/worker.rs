@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::engine::TransferEngine;
-use crate::error::MagnumError;
+use crate::error::{MagnumError, Result};
 
 /// Pluggable execution strategy for asynchronous endpoint handshakes.
 ///
@@ -78,11 +78,12 @@ impl HandshakeDriver for QueuedHandshakeDriver {
 /// Optional observer callback invoked whenever a background shard worker encounters an error.
 pub type WorkerErrorHandler = Arc<dyn Fn(usize, &MagnumError) + Send + Sync>;
 
-/// RAII handle for background per-shard worker threads started by
+/// Exclusive RAII lease handle for background per-shard worker threads started by
 /// [`TransferEngine::start_workers`] or [`TransferEngine::start_workers_with_error_handler`].
 ///
-/// Tracks worker error counts and the most recent error so background poll failures
-/// are never silently swallowed. Dropping this guard cleanly joins all threads.
+/// Only one live `ShardedWorkerGuard` may exist per [`TransferEngine`] at a time
+/// (enforced atomically at spawn time), preventing duplicate competing worker pools
+/// and guaranteeing `workers_running` stays consistent until all threads are joined.
 pub struct ShardedWorkerGuard {
     engine: Arc<TransferEngine>,
     stop: Arc<AtomicBool>,
@@ -92,15 +93,24 @@ pub struct ShardedWorkerGuard {
 }
 
 impl ShardedWorkerGuard {
-    pub(crate) fn spawn(
+    pub(crate) fn try_spawn(
         engine: Arc<TransferEngine>,
         on_error: Option<WorkerErrorHandler>,
-    ) -> Self {
+    ) -> Result<Self> {
+        if engine
+            .workers_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(MagnumError::Busy(
+                "background shard workers are already running for this engine".into(),
+            ));
+        }
+
         let stop = Arc::new(AtomicBool::new(false));
         let error_count = Arc::new(AtomicU64::new(0));
         let last_error: Arc<Mutex<Option<(usize, String)>>> = Arc::new(Mutex::new(None));
         let num_shards = engine.num_shards();
-        engine.active_workers.store(num_shards, Ordering::SeqCst);
 
         let mut handles = Vec::with_capacity(num_shards);
         for shard_id in 0..num_shards {
@@ -110,7 +120,7 @@ impl ShardedWorkerGuard {
             let last_err = Arc::clone(&last_error);
             let err_cb = on_error.clone();
 
-            let handle = std::thread::Builder::new()
+            let spawn_res = std::thread::Builder::new()
                 .name(format!("magnum-shard-{shard_id}"))
                 .spawn(move || {
                     let mut idle_spins: u32 = 0;
@@ -137,18 +147,30 @@ impl ShardedWorkerGuard {
                             }
                         }
                     }
-                })
-                .expect("failed to spawn magnum shard worker thread");
-            handles.push(handle);
+                });
+
+            match spawn_res {
+                Ok(handle) => handles.push(handle),
+                Err(io_err) => {
+                    stop.store(true, Ordering::SeqCst);
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    engine.workers_running.store(false, Ordering::Release);
+                    return Err(MagnumError::Io(format!(
+                        "failed to spawn shard worker {shard_id}: {io_err}"
+                    )));
+                }
+            }
         }
 
-        Self {
+        Ok(Self {
             engine,
             stop,
             error_count,
             last_error,
             handles,
-        }
+        })
     }
 
     /// Total number of errors observed across all background shard workers.
@@ -171,7 +193,7 @@ impl ShardedWorkerGuard {
             for h in self.handles.drain(..) {
                 let _ = h.join();
             }
-            self.engine.active_workers.store(0, Ordering::SeqCst);
+            self.engine.workers_running.store(false, Ordering::Release);
         }
     }
 }

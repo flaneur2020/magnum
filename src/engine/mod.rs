@@ -7,7 +7,7 @@ pub use worker::{
     WorkerErrorHandler,
 };
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use crate::backend::{GdrRegistrationKind, RdmaBackend};
 use crate::control::ControlPlane;
 use crate::engine::memory_registry::MemoryRegistry;
 use crate::engine::shard::{
-    decode_sharded_id, EngineShard, ShardContext, StagedReadRange, MAX_SHARDS, PASSIVE_EP_BASE,
+    decode_sharded_id, EngineShard, ShardContext, MAX_SHARDS, PASSIVE_EP_BASE,
 };
 use crate::error::{InvariantViolation, MagnumError, Result};
 use crate::memory::MemorySpace;
@@ -24,8 +24,8 @@ use crate::protocol::ProtocolConfig;
 use crate::segment::{BootstrapDesc, SegmentDesc, SegmentManager};
 use crate::topology::Topology;
 use crate::types::{
-    BatchId, Clock, EndpointId, MemoryOptions, Notification, OpCode, RdmaParams, ResourceCounts,
-    SegmentId, SystemClock, TaskStatus, TransferRequest, LOCAL_SEGMENT_ID,
+    BatchId, Clock, EndpointId, MemoryOptions, Notification, RdmaParams, ResourceCounts, SegmentId,
+    SystemClock, TaskStatus, TransferRequest, LOCAL_SEGMENT_ID,
 };
 
 /// Fluent builder for [`TransferEngine`], eliminating positional constructor bloat.
@@ -160,7 +160,7 @@ impl EngineBuilder {
             registry,
             shards,
             next_batch_shard: AtomicUsize::new(0),
-            active_workers: AtomicUsize::new(0),
+            workers_running: AtomicBool::new(false),
             inbound_notifications: Arc::clone(&inbound_notifications),
         });
 
@@ -181,7 +181,7 @@ pub struct TransferEngine {
     registry: MemoryRegistry,
     shards: Vec<Arc<EngineShard>>,
     next_batch_shard: AtomicUsize,
-    pub(crate) active_workers: AtomicUsize,
+    pub(crate) workers_running: AtomicBool,
     inbound_notifications: Arc<Mutex<Vec<Notification>>>,
 }
 
@@ -271,17 +271,21 @@ impl TransferEngine {
     }
 
     /// Spawn one dedicated background worker thread per shard for parallel progress.
-    pub fn start_workers(self: &Arc<Self>) -> ShardedWorkerGuard {
-        ShardedWorkerGuard::spawn(Arc::clone(self), None)
+    ///
+    /// Returns [`MagnumError::Busy`] if background workers are already running for this engine.
+    pub fn start_workers(self: &Arc<Self>) -> Result<ShardedWorkerGuard> {
+        ShardedWorkerGuard::try_spawn(Arc::clone(self), None)
     }
 
     /// Spawn background per-shard workers with an error callback invoked whenever
     /// any shard poll returns `Err`.
+    ///
+    /// Returns [`MagnumError::Busy`] if background workers are already running for this engine.
     pub fn start_workers_with_error_handler(
         self: &Arc<Self>,
         on_error: WorkerErrorHandler,
-    ) -> ShardedWorkerGuard {
-        ShardedWorkerGuard::spawn(Arc::clone(self), Some(on_error))
+    ) -> Result<ShardedWorkerGuard> {
+        ShardedWorkerGuard::try_spawn(Arc::clone(self), Some(on_error))
     }
 
     /// Enable ITF trace recording on all shards for offline Quint analysis.
@@ -437,64 +441,13 @@ impl TransferEngine {
         notification: Option<(SegmentId, Notification)>,
     ) -> Result<()> {
         let (shard, local_batch) = self.resolve_batch(batch_id)?;
-
-        let local_seg = self.ctx.segments.local();
-        let mut effective_requests = Vec::with_capacity(requests.len());
-        let mut staged_read_ranges = Vec::new();
-
-        for mut req in requests {
-            if req.length > 0 && local_seg.find_buffer(req.source_addr, req.length).is_none() {
-                return Err(MagnumError::NotFound(format!(
-                    "local buffer out of bounds: addr={:#x}, length={}",
-                    req.source_addr, req.length
-                )));
-            }
-            let target_seg = self.ctx.segments.get(req.target_id)?;
-            if req.length > 0 {
-                let Some(remote_buf) = target_seg.find_buffer(req.target_addr, req.length) else {
-                    return Err(MagnumError::NotFound(format!(
-                        "remote buffer out of bounds: addr={:#x}, length={}",
-                        req.target_addr, req.length
-                    )));
-                };
-                if remote_buf.mem_type.is_device() && !remote_buf.gdr_registered {
-                    return Err(MagnumError::Transport(format!(
-                        "remote GPU buffer at {:#x} ({}) is not GDR-registered",
-                        req.target_addr, remote_buf.location
-                    )));
-                }
-            }
-
-            if req.length > 0 {
-                if let Some(staged_src) = self.registry.staging_addr_for(req.source_addr, req.length)
-                {
-                    let gpu_addr = req.source_addr;
-                    match req.opcode {
-                        OpCode::Write => {
-                            self.ctx
-                                .memory
-                                .copy_between(gpu_addr, staged_src, req.length as usize)?;
-                        }
-                        OpCode::Read => {
-                            staged_read_ranges.push(StagedReadRange {
-                                staging_base: staged_src,
-                                gpu_base: gpu_addr,
-                                length: req.length,
-                            });
-                        }
-                    }
-                    req.source_addr = staged_src;
-                }
-            }
-            effective_requests.push(req);
-        }
-
+        let prepared = self.registry.prepare_transfer_requests(requests)?;
         shard.submit_transfer(
             &self.ctx,
             local_batch,
-            effective_requests,
+            prepared.requests,
             notification,
-            &staged_read_ranges,
+            &prepared.staged_read_ranges,
         )
     }
 
@@ -551,7 +504,7 @@ impl TransferEngine {
         let deadline = Instant::now() + timeout;
         let mut spins: u32 = 0;
         loop {
-            if self.active_workers.load(Ordering::Acquire) == 0 {
+            if !self.workers_running.load(Ordering::Acquire) {
                 self.poll_shard(shard_id)?;
             }
             let status = self.get_overall_status(batch_id)?;
