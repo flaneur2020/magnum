@@ -845,3 +845,383 @@ fn quint_qp_lifecycle_itf_traces_conform_to_rust_backend() {
     }
     assert!(replayed >= 1);
 }
+
+/// Replay Quint ITF traces from `quint/rail_circuit_breaker.qnt` 1-to-1 against `RailMonitor`.
+#[test]
+fn quint_rail_circuit_breaker_itf_traces_conform_to_rust() {
+    use magnum::rail::RailMonitor;
+
+    if Command::new("quint").arg("--version").output().is_err() {
+        return;
+    }
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let out_pattern = tmp_dir.path().join("rail_trace_{seq}.itf.json");
+    let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("quint")
+        .join("rail_circuit_breaker.qnt");
+
+    let output = Command::new("quint")
+        .args(["run"])
+        .arg(&spec_path)
+        .args([
+            "--invariant=all_invariants",
+            "--max-samples=200",
+            "--max-steps=35",
+            "--n-traces=5",
+            "--seed=0x20261225",
+        ])
+        .arg(format!("--out-itf={}", out_pattern.display()))
+        .output()
+        .expect("failed to execute quint");
+    assert!(
+        output.status.success(),
+        "quint run rail_circuit_breaker failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut replayed = 0usize;
+    for seq in 0..5 {
+        let trace_path = tmp_dir.path().join(format!("rail_trace_{seq}.itf.json"));
+        if !trace_path.exists() {
+            continue;
+        }
+        let trace = ItfTrace::from_json_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
+        let mut rm = RailMonitor::new(2, 20, 10, 40);
+        let topo = Topology::synthetic(2, 1, 100);
+        rm.load_default(&topo, &topo);
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap();
+            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+
+            match kind {
+                "Init" | "Tick" => {}
+                "MarkFailed" => {
+                    rm.mark_failed(NicId(0), NicId(a1 as usize), a2);
+                }
+                "MarkRecovered" => {
+                    rm.mark_recovered(NicId(0), NicId(a1 as usize));
+                }
+                other => panic!("unknown rail_circuit_breaker action: {other}"),
+            }
+
+            for pair in itf_as_map(&qstate["rails"]).unwrap() {
+                let r_nic = NicId(itf_as_usize(&pair[0]).unwrap());
+                let qr = &pair[1];
+                let rr = rm.rail_states.get(&(NicId(0), r_nic)).unwrap();
+                assert_eq!(
+                    rr.error_count as u64,
+                    itf_as_u64(&qr["error_count"]).unwrap(),
+                    "trace {seq} step {step_idx} ({kind}) rail {r_nic:?}: error_count"
+                );
+                assert_eq!(
+                    rr.cooldown_ns,
+                    itf_as_u64(&qr["cooldown_ns"]).unwrap(),
+                    "trace {seq} step {step_idx} ({kind}) rail {r_nic:?}: cooldown_ns"
+                );
+                assert_eq!(
+                    rr.paused,
+                    qr["paused"].as_bool().unwrap(),
+                    "trace {seq} step {step_idx} ({kind}) rail {r_nic:?}: paused"
+                );
+                assert_eq!(
+                    rr.resume_at_ns,
+                    itf_as_u64(&qr["resume_at_ns"]).unwrap(),
+                    "trace {seq} step {step_idx} ({kind}) rail {r_nic:?}: resume_at_ns"
+                );
+            }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+/// Replay Quint ITF traces from `quint/sieve_cache.qnt` 1-to-1 against `SieveEndpointStore`.
+#[test]
+fn quint_sieve_cache_itf_traces_conform_to_rust() {
+    use magnum::sieve::SieveEndpointStore;
+
+    if Command::new("quint").arg("--version").output().is_err() {
+        return;
+    }
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let out_pattern = tmp_dir.path().join("sieve_trace_{seq}.itf.json");
+    let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("quint")
+        .join("sieve_cache.qnt");
+
+    let output = Command::new("quint")
+        .args(["run"])
+        .arg(&spec_path)
+        .args([
+            "--invariant=all_invariants",
+            "--max-samples=200",
+            "--max-steps=35",
+            "--n-traces=5",
+            "--seed=0x20261225",
+        ])
+        .arg(format!("--out-itf={}", out_pattern.display()))
+        .output()
+        .expect("failed to execute quint");
+    assert!(
+        output.status.success(),
+        "quint run sieve_cache failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let key_to_path = |k: usize| PostPath {
+        local_nic: NicId(0),
+        remote_segment: SegmentId(1),
+        remote_nic: NicId(k),
+    };
+
+    let mut replayed = 0usize;
+    for seq in 0..5 {
+        let trace_path = tmp_dir.path().join(format!("sieve_trace_{seq}.itf.json"));
+        if !trace_path.exists() {
+            continue;
+        }
+        let trace = ItfTrace::from_json_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
+        let mut store = SieveEndpointStore::new(3);
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap();
+            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+
+            match kind {
+                "Init" => {}
+                "Insert" => {
+                    store.insert(key_to_path(a1 as usize), EndpointId(a2));
+                }
+                "Get" => {
+                    assert!(store.get(&key_to_path(a1 as usize)).is_some());
+                }
+                "Remove" => {
+                    assert!(store.remove_by_path(&key_to_path(a1 as usize)).is_some());
+                }
+                "Reclaim" => {
+                    assert!(store.reclaim_one(EndpointId(a1)));
+                }
+                other => panic!("unknown sieve_cache action: {other}"),
+            }
+
+            store.check_invariants().unwrap();
+            let q_hand = itf_as_i64(&qstate["hand"]).unwrap();
+            let r_hand: i64 = store.hand().map(|h| h as i64).unwrap_or(-1);
+            assert_eq!(
+                r_hand, q_hand,
+                "trace {seq} step {step_idx} ({kind}): SIEVE hand mismatch"
+            );
+            let q_waiting: BTreeSet<EndpointId> = itf_as_set(&qstate["waiting"])
+                .unwrap()
+                .iter()
+                .map(|v| EndpointId(itf_as_u64(v).unwrap()))
+                .collect();
+            assert_eq!(
+                store.waiting_ids(),
+                &q_waiting,
+                "trace {seq} step {step_idx} ({kind}): SIEVE waiting mismatch"
+            );
+            let q_order: Vec<PostPath> = qstate["order"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| key_to_path(itf_as_usize(v).unwrap()))
+                .collect();
+            assert_eq!(
+                store.order(),
+                &q_order[..],
+                "trace {seq} step {step_idx} ({kind}): SIEVE order mismatch"
+            );
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+/// Replay Quint ITF traces from `quint/batch_lifecycle.qnt` 1-to-1 against `ProtocolMachine::overall_status`.
+#[test]
+fn quint_batch_lifecycle_itf_traces_conform_to_rust() {
+    if Command::new("quint").arg("--version").output().is_err() {
+        return;
+    }
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let out_pattern = tmp_dir.path().join("batch_trace_{seq}.itf.json");
+    let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("quint")
+        .join("batch_lifecycle.qnt");
+
+    let output = Command::new("quint")
+        .args(["run"])
+        .arg(&spec_path)
+        .args([
+            "--invariant=all_invariants",
+            "--max-samples=200",
+            "--max-steps=35",
+            "--n-traces=5",
+            "--seed=0x20261225",
+        ])
+        .arg(format!("--out-itf={}", out_pattern.display()))
+        .output()
+        .expect("failed to execute quint");
+    assert!(
+        output.status.success(),
+        "quint run batch_lifecycle failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut replayed = 0usize;
+    for seq in 0..5 {
+        let trace_path = tmp_dir.path().join(format!("batch_trace_{seq}.itf.json"));
+        if !trace_path.exists() {
+            continue;
+        }
+        let trace = ItfTrace::from_json_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
+        let mut cfg = quint_model_config();
+        cfg.max_retry_count = 1; // 1 error immediately fails the slice/task
+        cfg.max_qp_wr = 16;
+        let mut machine = ProtocolMachine::new(cfg);
+        let topo = Topology::synthetic(1, 1, 100);
+        machine.load_local_topology(&topo);
+        machine.load_peer_topology(SegmentId(1), &topo, &topo);
+
+        let path = PostPath {
+            local_nic: NicId(0),
+            remote_segment: SegmentId(1),
+            remote_nic: NicId(0),
+        };
+        let ep_id = machine
+            .step(EngineAction::CreateEndpoint { path })
+            .unwrap()
+            .created_endpoint
+            .unwrap();
+        machine
+            .step(EngineAction::EndpointConnected { ep_id })
+            .unwrap();
+
+        let mut cur_batch: Option<BatchId> = None;
+        let mut task_to_slice: std::collections::BTreeMap<u64, SliceId> =
+            std::collections::BTreeMap::new();
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = act["kind"].as_str().unwrap();
+            let a1 = itf_as_u64(&act["arg1"]).unwrap();
+            let now_ns = 11 + step_idx as u64;
+
+            match kind {
+                "Init" => {}
+                "AllocBatch" => {
+                    let bid = machine
+                        .step(EngineAction::AllocateBatch {
+                            max_size: a1 as usize,
+                        })
+                        .unwrap()
+                        .created_batch
+                        .unwrap();
+                    cur_batch = Some(bid);
+                    task_to_slice.clear();
+                }
+                "SubmitTask" => {
+                    let bid = cur_batch.unwrap();
+                    let out = machine
+                        .step(EngineAction::SubmitTransfer {
+                            batch_id: bid,
+                            requests: vec![TransferRequest {
+                                opcode: OpCode::Write,
+                                source_addr: 0x1000,
+                                target_id: SegmentId(1),
+                                target_addr: 0x2000,
+                                length: 1024,
+                            }],
+                            notification: None,
+                            now_ns,
+                        })
+                        .unwrap();
+                    let sid = out.created_slices[0];
+                    // Ensure endpoint is Ready (a prior ResolveTaskErr may have reset it)
+                    let active_ep = match machine.active_endpoint_for(&path) {
+                        Some((e, EndpointStatus::Ready)) => e,
+                        _ => {
+                            let new_ep = machine
+                                .step(EngineAction::CreateEndpoint { path })
+                                .unwrap()
+                                .created_endpoint
+                                .unwrap();
+                            machine
+                                .step(EngineAction::EndpointConnected { ep_id: new_ep })
+                                .unwrap();
+                            new_ep
+                        }
+                    };
+                    machine
+                        .step(EngineAction::ScheduleSlice {
+                            slice_id: sid,
+                            ep_id: active_ep,
+                            qp_index: 0,
+                            now_ns,
+                        })
+                        .unwrap();
+                    task_to_slice.insert(a1, sid);
+                }
+                "ResolveTaskOk" => {
+                    let sid = task_to_slice[&a1];
+                    machine
+                        .step(EngineAction::CompleteSliceOk {
+                            slice_id: sid,
+                            now_ns,
+                        })
+                        .unwrap();
+                }
+                "ResolveTaskErr" => {
+                    let sid = task_to_slice[&a1];
+                    machine
+                        .step(EngineAction::CompleteSliceErr {
+                            slice_id: sid,
+                            is_flush: false,
+                            now_ns,
+                        })
+                        .unwrap();
+                }
+                "FreeBatch" => {
+                    let bid = cur_batch.take().unwrap();
+                    machine
+                        .step(EngineAction::FreeBatch { batch_id: bid })
+                        .unwrap();
+                    task_to_slice.clear();
+                }
+                other => panic!("unknown batch_lifecycle action: {other}"),
+            }
+
+            machine.check_invariants().unwrap();
+            if let Some(bid) = cur_batch {
+                let q_tasks = itf_as_map(&qstate["tasks"]).unwrap();
+                let any_pending = q_tasks
+                    .iter()
+                    .any(|p| parse_quint_tag(&p[1]) == "TPending");
+                let any_failed = q_tasks
+                    .iter()
+                    .any(|p| parse_quint_tag(&p[1]) == "TFailed");
+                let expected = if q_tasks.is_empty() {
+                    TransferStatus::Initial
+                } else if any_pending {
+                    TransferStatus::Pending
+                } else if any_failed {
+                    TransferStatus::Failed
+                } else {
+                    TransferStatus::Completed
+                };
+                assert_eq!(
+                    machine.overall_status(bid).unwrap().status,
+                    expected,
+                    "trace {seq} step {step_idx} ({kind}): batch overall_status mismatch"
+                );
+            }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}

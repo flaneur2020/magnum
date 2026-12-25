@@ -193,7 +193,7 @@ impl ProtocolMachine {
                 notification,
                 now_ns,
             } => self.handle_submit_transfer(batch_id, requests, notification, now_ns, &mut out)?,
-            EngineAction::CreateEndpoint { path } => self.handle_create_endpoint(path, &mut out),
+            EngineAction::CreateEndpoint { path } => self.handle_create_endpoint(path, &mut out)?,
             EngineAction::EndpointConnected { ep_id } => self.handle_endpoint_connected(ep_id)?,
             EngineAction::EndpointConnectFailed { ep_id, now_ns } => {
                 self.handle_endpoint_connect_failed(ep_id, now_ns, &mut out)?
@@ -322,6 +322,18 @@ impl ProtocolMachine {
             )));
         }
 
+        // Validate address + length bounds before mutating any state.
+        for req in &requests {
+            if req.source_addr.checked_add(req.length).is_none()
+                || req.target_addr.checked_add(req.length).is_none()
+            {
+                return Err(MagnumError::InvalidArgument(format!(
+                    "transfer address + length overflow: src={:#x}, dst={:#x}, len={}",
+                    req.source_addr, req.target_addr, req.length
+                )));
+            }
+        }
+
         let block_size = self.state.config.block_size.max(1);
         let mut created_task_ids = Vec::with_capacity(requests.len());
 
@@ -404,7 +416,12 @@ impl ProtocolMachine {
         Ok(())
     }
 
-    fn handle_create_endpoint(&mut self, path: PostPath, out: &mut StepOutcome) {
+    fn handle_create_endpoint(&mut self, path: PostPath, out: &mut StepOutcome) -> Result<()> {
+        if self.state.sieve.peek(&path).is_some() {
+            return Err(MagnumError::InvalidState(format!(
+                "endpoint already active for path {path:?}"
+            )));
+        }
         let ep_id = EndpointId(self.state.next_endpoint_id);
         self.state.next_endpoint_id += 1;
         let record = EndpointRecord::new(ep_id, path, self.state.config.num_qps_per_endpoint);
@@ -413,6 +430,7 @@ impl ProtocolMachine {
         out.created_endpoint = Some(ep_id);
         out.effects
             .push(EngineEffect::InitiateHandshake { ep_id, path });
+        Ok(())
     }
 
     fn handle_endpoint_connected(&mut self, ep_id: EndpointId) -> Result<()> {
@@ -744,6 +762,12 @@ impl ProtocolMachine {
             .endpoints
             .get_mut(&ep_id)
             .ok_or_else(|| MagnumError::NotFound(format!("endpoint {ep_id:?}")))?;
+        if ep.status == EndpointStatus::Handshaking {
+            return Err(MagnumError::InvalidState(format!(
+                "cannot reset endpoint {:?} while handshake is in flight",
+                ep_id
+            )));
+        }
         let path = ep.path;
         if ep.status != EndpointStatus::Reset {
             ep.status = EndpointStatus::Reset;
@@ -895,7 +919,7 @@ impl ProtocolMachine {
             .ok_or_else(|| MagnumError::NotFound(format!("batch {batch_id:?}")))?;
         if batch.task_ids.is_empty() {
             return Ok(TaskStatus {
-                status: TransferStatus::Completed,
+                status: TransferStatus::Initial,
                 transferred_bytes: 0,
             });
         }
@@ -921,10 +945,10 @@ impl ProtocolMachine {
             }
         }
 
-        let status = if let Some(err) = first_err {
-            err
-        } else if any_pending {
+        let status = if any_pending {
             TransferStatus::Pending
+        } else if let Some(err) = first_err {
+            err
         } else {
             TransferStatus::Completed
         };

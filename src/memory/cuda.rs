@@ -317,24 +317,28 @@ impl MemorySpace for CudaMemorySpace {
     }
 
     fn free(&self, addr: u64) -> Result<()> {
-        let entry = self
-            .allocs
-            .write()
-            .unwrap()
-            .remove(&addr)
-            .ok_or_else(|| MagnumError::NotFound(format!("buffer at {addr:#x}")))?;
-        if let CudaOrHostAlloc::Cuda { device_id, .. } = entry {
+        let mut allocs = self.allocs.write().unwrap();
+        let device_id_opt = match allocs.get(&addr) {
+            Some(CudaOrHostAlloc::Cuda { device_id, .. }) => Some(*device_id),
+            Some(CudaOrHostAlloc::Host { .. }) => None,
+            None => return Err(MagnumError::NotFound(format!("buffer at {addr:#x}"))),
+        };
+        if let Some(device_id) = device_id_opt {
+            // Free VRAM BEFORE removing metadata so a failed `cuMemFree_v2` never leaks VRAM.
             self.set_device_ctx(device_id)?;
             let rc = unsafe { (self.loader.cu_mem_free)(addr) };
             if rc != CUDA_SUCCESS {
                 return Err(MagnumError::Transport(format!("cuMemFree_v2 failed: {rc}")));
             }
         }
+        allocs.remove(&addr);
         Ok(())
     }
 
     fn write(&self, addr: u64, offset: usize, data: &[u8]) -> Result<()> {
-        let target = addr + offset as u64;
+        let target = addr
+            .checked_add(offset as u64)
+            .ok_or_else(|| MagnumError::InvalidArgument("write address + offset overflow".into()))?;
         let len = data.len();
         // Fast path for CUDA device writes: hold `allocs.read()` across `cuMemcpyHtoD_v2`
         // so concurrent `free()` cannot UAF the device pointer (lock order: allocs -> contexts).
@@ -380,7 +384,9 @@ impl MemorySpace for CudaMemorySpace {
     }
 
     fn read(&self, addr: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
-        let target = addr + offset as u64;
+        let target = addr
+            .checked_add(offset as u64)
+            .ok_or_else(|| MagnumError::InvalidArgument("read address + offset overflow".into()))?;
         let allocs = self.allocs.read().unwrap();
         let Some((base, entry)) =
             find_containing_entry(&allocs, target, len as u64, CudaOrHostAlloc::len_u64)
@@ -451,9 +457,49 @@ impl MemorySpace for CudaMemorySpace {
                 Ok(())
             }
             (None, None) => {
-                unsafe {
-                    std::ptr::copy(src_addr as *const u8, dst_addr as *mut u8, len);
-                }
+                // Upgrade from read lock to exclusive write lock before mutating host memory
+                // so concurrent readers cannot observe a data race (UB).
+                drop(pinned);
+                let len_u64 = len as u64;
+                let mut allocs = self.allocs.write().unwrap();
+                let src_data = {
+                    let (base, entry) = find_containing_entry(
+                        &allocs,
+                        src_addr,
+                        len_u64,
+                        CudaOrHostAlloc::len_u64,
+                    )
+                    .ok_or_else(|| {
+                        MagnumError::NotFound(format!(
+                            "source buffer out of bounds: addr={src_addr:#x}, len={len}"
+                        ))
+                    })?;
+                    let CudaOrHostAlloc::Host { buf, .. } = entry else {
+                        return Err(MagnumError::InvalidState(
+                            "expected host source buffer".into(),
+                        ));
+                    };
+                    let off = (src_addr - base) as usize;
+                    buf[off..off + len].to_vec()
+                };
+                let (dst_base, dst_entry) = find_containing_entry_mut(
+                    &mut allocs,
+                    dst_addr,
+                    len_u64,
+                    CudaOrHostAlloc::len_u64,
+                )
+                .ok_or_else(|| {
+                    MagnumError::NotFound(format!(
+                        "destination buffer out of bounds: addr={dst_addr:#x}, len={len}"
+                    ))
+                })?;
+                let CudaOrHostAlloc::Host { buf, .. } = dst_entry else {
+                    return Err(MagnumError::InvalidState(
+                        "expected host destination buffer".into(),
+                    ));
+                };
+                let dst_off = (dst_addr - dst_base) as usize;
+                buf[dst_off..dst_off + len].copy_from_slice(&src_data);
                 Ok(())
             }
         }

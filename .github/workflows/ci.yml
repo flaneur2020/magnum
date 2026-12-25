@@ -26,24 +26,21 @@ jobs:
 
       - name: Typecheck specifications
         run: |
-          quint typecheck quint/rdma_transfer_engine.qnt
-          quint typecheck quint/memory_registry.qnt
-          quint typecheck quint/resource_lifecycle.qnt
-          quint typecheck quint/qp_lifecycle.qnt
+          for spec in quint/*.qnt; do
+            quint typecheck "$spec"
+          done
 
       - name: Run Quint scenario tests
         run: |
-          quint test quint/rdma_transfer_engine.qnt
-          quint test quint/memory_registry.qnt
-          quint test quint/resource_lifecycle.qnt
-          quint test quint/qp_lifecycle.qnt
+          for spec in quint/*.qnt; do
+            quint test "$spec"
+          done
 
       - name: Check safety invariants
         run: |
-          quint run quint/rdma_transfer_engine.qnt --invariant=all_invariants --max-samples=2000 --max-steps=40
-          quint run quint/memory_registry.qnt --invariant=all_invariants --max-samples=2000 --max-steps=35
-          quint run quint/resource_lifecycle.qnt --invariant=all_invariants --max-samples=2000 --max-steps=35
-          quint run quint/qp_lifecycle.qnt --invariant=all_invariants --max-samples=2000 --max-steps=40
+          for spec in quint/*.qnt; do
+            quint run "$spec" --invariant=all_invariants --max-samples=2000 --max-steps=40
+          done
 
       - name: Verify MBT coverage observations are reachable
         run: |
@@ -135,11 +132,11 @@ jobs:
       - name: Install Quint
         run: npm install -g @informalsystems/quint
 
-      - name: Symbolically verify memory_registry, resource_lifecycle, & qp_lifecycle invariants with Apalache
+      - name: Symbolically verify Quint invariants with Apalache
         run: |
-          quint verify quint/memory_registry.qnt --invariant=all_invariants --max-steps=8
-          quint verify quint/resource_lifecycle.qnt --invariant=all_invariants --max-steps=8
-          quint verify quint/qp_lifecycle.qnt --invariant=all_invariants --max-steps=8
+          for spec in quint/memory_registry.qnt quint/resource_lifecycle.qnt quint/qp_lifecycle.qnt quint/rail_circuit_breaker.qnt quint/sieve_cache.qnt quint/batch_lifecycle.qnt; do
+            quint verify "$spec" --invariant=all_invariants --max-steps=8
+          done
 
   mutants:
     name: Mutation Testing (manual trigger)

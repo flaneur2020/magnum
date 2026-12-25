@@ -24,9 +24,8 @@ pub struct SieveEndpointStore {
 
 impl SieveEndpointStore {
     pub fn new(max_size: usize) -> Self {
-        assert!(max_size > 0, "SIEVE store capacity must be > 0");
         Self {
-            max_size,
+            max_size: max_size.max(1),
             active: BTreeMap::new(),
             order: Vec::new(),
             hand: None,
@@ -79,12 +78,15 @@ impl SieveEndpointStore {
     }
 
     /// Insert a newly created endpoint for `key`, evicting a victim if at capacity.
-    /// Returns any evicted `EndpointId` (which is also placed in `waiting_list`).
+    /// Returns any replaced or evicted `EndpointId` (which is also placed in `waiting_list`).
     pub fn insert(&mut self, key: PostPath, ep_id: EndpointId) -> Option<EndpointId> {
-        if let Some((old_id, _)) = self.active.remove(&key) {
+        let replaced = if let Some((old_id, _)) = self.active.remove(&key) {
             self.remove_from_order(&key);
             self.waiting_list.insert(old_id);
-        }
+            Some(old_id)
+        } else {
+            None
+        };
 
         let evicted = if self.active.len() >= self.max_size {
             self.evict_one()
@@ -97,7 +99,7 @@ impl SieveEndpointStore {
         if let Some(h) = self.hand.as_mut() {
             *h += 1;
         }
-        evicted
+        evicted.or(replaced)
     }
 
     /// Explicitly remove an endpoint (e.g., after reset) and move it to `waiting_list`.
@@ -191,7 +193,7 @@ impl SieveEndpointStore {
                 Some(_) if self.order.is_empty() => None,
                 Some(h) if h == pos => {
                     if pos == 0 {
-                        None
+                        Some(self.order.len() - 1)
                     } else {
                         Some(pos - 1)
                     }

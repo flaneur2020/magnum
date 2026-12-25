@@ -138,13 +138,18 @@ module rdma_transfer_engine {
     ALL_NICS.mapBy(_ => 0)
 
   pure def markRailFailed(r: RailRec, ts: int): RailRec = {
-    val nextErr = r.error_count + 1
-    if (nextErr >= RAIL_ERROR_THRESHOLD) {
-      val doubled = if (r.cooldown_ns == 0) RAIL_COOLDOWN_NS else r.cooldown_ns * 2
-      val nextCd = if (doubled > RAIL_MAX_COOLDOWN_NS) RAIL_MAX_COOLDOWN_NS else doubled
-      { error_count: nextErr, cooldown_ns: nextCd, paused: true, resume_at_ns: ts + nextCd }
+    if (r.paused and ts < r.resume_at_ns) {
+      r
     } else {
-      { ...r, error_count: nextErr }
+      val resumed = r.paused and ts >= r.resume_at_ns
+      val nextErr = if (resumed) 1 else r.error_count + 1
+      if (nextErr >= RAIL_ERROR_THRESHOLD) {
+        val doubled = if (r.cooldown_ns == 0) RAIL_COOLDOWN_NS else r.cooldown_ns * 2
+        val nextCd = if (doubled > RAIL_MAX_COOLDOWN_NS) RAIL_MAX_COOLDOWN_NS else doubled
+        { error_count: nextErr, cooldown_ns: nextCd, paused: true, resume_at_ns: ts + nextCd }
+      } else {
+        { error_count: nextErr, cooldown_ns: r.cooldown_ns, paused: false, resume_at_ns: 0 }
+      }
     }
   }
 
@@ -284,7 +289,7 @@ module rdma_transfer_engine {
       val newOrder = removeAt(order, posRes)
       val newHand =
         if (hand < 0 or newOrder.length() == 0) -1
-        else if (hand == posRes) (if (posRes == 0) -1 else posRes - 1)
+        else if (hand == posRes) (if (posRes == 0) newOrder.length() - 1 else posRes - 1)
         else if (hand > posRes) hand - 1
         else hand
       {

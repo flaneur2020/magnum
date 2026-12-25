@@ -582,9 +582,15 @@ impl RdmaBackend for SimRdmaBackend {
         _local_nic: NicId,
         num_qps: usize,
     ) -> Result<(Vec<u32>, u32)> {
+        let mut eps = self.state.endpoints.lock().unwrap();
+        if eps.contains_key(&ep_id) {
+            return Err(MagnumError::InvalidState(format!(
+                "endpoint {ep_id:?} already exists in backend"
+            )));
+        }
         let qp_nums: Vec<u32> = (0..num_qps).map(|_| self.fabric.alloc_qp_num()).collect();
         let notify_qp = self.fabric.alloc_qp_num();
-        self.state.endpoints.lock().unwrap().insert(
+        eps.insert(
             ep_id,
             SimEndpoint {
                 connected: false,

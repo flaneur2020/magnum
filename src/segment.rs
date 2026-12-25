@@ -249,8 +249,14 @@ impl SegmentManager {
 
     pub fn refresh_remote(&self, id: SegmentId, desc: SegmentDesc) -> Result<()> {
         let mut state = self.state.write().unwrap();
-        if !state.id_to_name.contains_key(&id) {
+        let Some(existing_name) = state.id_to_name.get(&id) else {
             return Err(MagnumError::NotFound(format!("segment {id:?}")));
+        };
+        if existing_name != &desc.name {
+            return Err(MagnumError::InvalidArgument(format!(
+                "segment {id:?} name mismatch: expected '{existing_name}', got '{}'",
+                desc.name
+            )));
         }
         state.cache.insert(id, Arc::new(desc));
         self.version.fetch_add(1, Ordering::SeqCst);

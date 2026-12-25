@@ -183,6 +183,11 @@ impl MemoryRegistry {
     }
 
     pub fn register(&self, addr: u64, length: u64, options: MemoryOptions) -> Result<()> {
+        if length == 0 {
+            return Err(MagnumError::InvalidArgument(
+                "cannot register zero-length memory region".into(),
+            ));
+        }
         {
             let st = self.state.lock().unwrap();
             if has_overlapping_range(&st.registered, addr, length) {
@@ -295,16 +300,18 @@ impl MemoryRegistry {
         Ok(())
     }
 
-    /// Validate local/remote buffer bounds and remote GDR capability, perform any
-    /// required D2H staging copies for Writes, and return staging-rewritten requests.
+    /// Validate ALL local/remote buffer bounds and remote GDR capability first,
+    /// and only then perform D2H staging copies for Writes so a failed validation
+    /// on request `i+1` never leaves request `i`'s staging buffer partially mutated.
     pub fn prepare_transfer_requests(
         &self,
         requests: Vec<TransferRequest>,
     ) -> Result<Vec<TransferRequest>> {
         let local_seg = self.segments.local();
-        let mut effective = Vec::with_capacity(requests.len());
+        let mut staging_targets: Vec<Option<u64>> = Vec::with_capacity(requests.len());
 
-        for mut req in requests {
+        // Phase 1: Validate every request before performing any side-effecting D2H copies.
+        for req in &requests {
             if req.length > 0 && local_seg.find_buffer(req.source_addr, req.length).is_none() {
                 return Err(MagnumError::NotFound(format!(
                     "local buffer out of bounds: addr={:#x}, length={}",
@@ -325,19 +332,21 @@ impl MemoryRegistry {
                         req.target_addr, remote_buf.location
                     )));
                 }
+                staging_targets.push(self.staging_addr_for(req.source_addr, req.length));
+            } else {
+                staging_targets.push(None);
             }
+        }
 
-            if req.length > 0 {
-                if let Some(staged_src) = self.staging_addr_for(req.source_addr, req.length) {
-                    if req.opcode == OpCode::Write {
-                        self.memory.copy_between(
-                            req.source_addr,
-                            staged_src,
-                            req.length as usize,
-                        )?;
-                    }
-                    req.source_addr = staged_src;
+        // Phase 2: Perform D2H staging copies and rewrite source addresses.
+        let mut effective = Vec::with_capacity(requests.len());
+        for (mut req, staged_opt) in requests.into_iter().zip(staging_targets) {
+            if let Some(staged_src) = staged_opt {
+                if req.opcode == OpCode::Write {
+                    self.memory
+                        .copy_between(req.source_addr, staged_src, req.length as usize)?;
                 }
+                req.source_addr = staged_src;
             }
             effective.push(req);
         }

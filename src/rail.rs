@@ -108,15 +108,16 @@ impl RailMonitor {
     }
 
     /// Pure (non-mutating) availability check at `now_ns`.
+    /// Unknown/uninitialized rails default to available (`true`).
     pub fn is_available_at(&self, local_nic: NicId, remote_nic: NicId, now_ns: TimestampNs) -> bool {
         let Some(st) = self.rail_states.get(&(local_nic, remote_nic)) else {
-            return false;
+            return true;
         };
         !st.paused || now_ns >= st.resume_at_ns
     }
 
     /// Record a transport failure on `(local_nic, remote_nic)` at `now_ns`.
-    /// Returns `true` if the rail transitioned into the `paused` state.
+    /// Returns `true` if the rail is paused after this failure.
     pub fn mark_failed(
         &mut self,
         local_nic: NicId,
@@ -128,20 +129,33 @@ impl RailMonitor {
             .entry((local_nic, remote_nic))
             .or_default();
 
-        if st.error_count == 0 || now_ns.saturating_sub(st.last_error_ns) > self.error_window_ns {
+        // Already paused and cooldown has NOT elapsed: do not double-escalate cooldown
+        // on concurrent inflight slice failures from the same dead rail.
+        if st.paused && now_ns < st.resume_at_ns {
+            st.last_error_ns = now_ns;
+            return true;
+        }
+
+        // If cooldown had elapsed (`resumed`) or error window expired, start a fresh count.
+        let resumed = st.paused && now_ns >= st.resume_at_ns;
+        let window_expired =
+            st.error_count == 0 || now_ns.saturating_sub(st.last_error_ns) > self.error_window_ns;
+        if resumed || window_expired {
             st.error_count = 1;
+            st.paused = false;
+            st.resume_at_ns = 0;
         } else {
             st.error_count = st.error_count.saturating_add(1);
         }
         st.last_error_ns = now_ns;
 
         if st.error_count >= self.error_threshold {
+            let base = self.base_cooldown_ns.max(1);
+            let max_cd = self.max_cooldown_ns.max(base);
             st.cooldown_ns = if st.cooldown_ns == 0 {
-                self.base_cooldown_ns
+                base
             } else {
-                st.cooldown_ns
-                    .saturating_mul(2)
-                    .min(self.max_cooldown_ns)
+                st.cooldown_ns.saturating_mul(2).min(max_cd)
             };
             st.paused = true;
             st.resume_at_ns = now_ns.saturating_add(st.cooldown_ns);

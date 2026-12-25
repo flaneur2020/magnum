@@ -56,9 +56,13 @@ impl DeviceQuota {
     }
 
     /// Merge NIC metadata from `topology` while preserving live `active_bytes`
-    /// and learned EWMA latency `beta0` for already-known NICs.
+    /// and learned EWMA latency `beta0` for already-known NICs, and pruning
+    /// idle NICs removed from `topology`.
     pub fn load_topology(&mut self, topology: &Topology) {
-        for nic_id in topology.rdma_nic_ids() {
+        let valid_nics = topology.rdma_nic_ids();
+        self.devices
+            .retain(|nic_id, entry| entry.active_bytes > 0 || valid_nics.contains(nic_id));
+        for nic_id in valid_nics {
             if let Some(entry) = topology.get_nic(nic_id) {
                 let bw_gbps = entry.bw_gbps.max(1) as f64;
                 self.devices
@@ -81,7 +85,12 @@ impl DeviceQuota {
     /// Predict completion time (in seconds) if `length` bytes are dispatched on `nic`.
     pub fn predict_time_sec(&self, nic: NicId, length: u64) -> Option<f64> {
         let d = self.devices.get(&nic)?;
-        let bytes_per_sec = (d.bw_gbps * 1e9) / 8.0;
+        let safe_bw = if d.bw_gbps.is_finite() && d.bw_gbps > 0.0 {
+            d.bw_gbps
+        } else {
+            1.0
+        };
+        let bytes_per_sec = (safe_bw * 1e9) / 8.0;
         let queued = d.active_bytes.saturating_add(length) as f64;
         Some(d.beta0 + queued / bytes_per_sec)
     }
@@ -115,7 +124,12 @@ impl DeviceQuota {
             d.active_bytes = d.active_bytes.saturating_sub(length);
             if let Some(obs) = observed_sec {
                 if obs.is_finite() && obs >= 0.0 {
-                    let bytes_per_sec = (d.bw_gbps * 1e9) / 8.0;
+                    let safe_bw = if d.bw_gbps.is_finite() && d.bw_gbps > 0.0 {
+                        d.bw_gbps
+                    } else {
+                        1.0
+                    };
+                    let bytes_per_sec = (safe_bw * 1e9) / 8.0;
                     let ideal = (length as f64) / bytes_per_sec;
                     let overhead = (obs - ideal).max(0.0);
                     d.beta0 = (1.0 - self.alpha) * d.beta0 + self.alpha * overhead;

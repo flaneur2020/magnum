@@ -71,7 +71,7 @@ impl Topology {
         let mut mem_list = Vec::with_capacity(num_numa);
         for numa in 0..num_numa {
             let mut tier0 = Vec::new();
-            let mut tier1 = Vec::new();
+            let tier1 = Vec::new();
             let mut tier2 = Vec::new();
             for (idx, nic) in nic_list.iter().enumerate() {
                 if nic.numa_node == numa {
@@ -79,9 +79,6 @@ impl Topology {
                 } else {
                     tier2.push(NicId(idx));
                 }
-            }
-            if tier0.is_empty() {
-                std::mem::swap(&mut tier1, &mut tier2);
             }
             mem_list.push(MemEntry {
                 name: format!("cpu:{numa}"),
@@ -214,7 +211,8 @@ impl Topology {
         self.mem_list.iter().find(|m| m.name == name)
     }
 
-    /// Return all candidate RDMA NICs for a memory location ordered by priority tier.
+    /// Return all valid candidate RDMA NICs for a memory location ordered by priority tier.
+    /// Filters out any out-of-bounds or non-RDMA NIC IDs (e.g. from untrusted remote topologies).
     pub fn preferred_nics(&self, location: &str, allow_cross_numa: bool) -> Vec<NicId> {
         if let Some(mem) = self.get_mem_by_name(location) {
             let mut out = Vec::new();
@@ -225,12 +223,17 @@ impl Topology {
             };
             for tier in &mem.device_list[..max_tier] {
                 for &nic in tier {
-                    if !out.contains(&nic) {
+                    let is_valid_rdma = self
+                        .nic_list
+                        .get(nic.0)
+                        .map(|n| n.nic_type == NicType::Rdma)
+                        .unwrap_or(false);
+                    if is_valid_rdma && !out.contains(&nic) {
                         out.push(nic);
                     }
                 }
             }
-            if !out.is_empty() {
+            if !out.is_empty() || !allow_cross_numa {
                 return out;
             }
         }

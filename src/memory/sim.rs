@@ -140,11 +140,17 @@ impl MemorySpace for SimMemorySpace {
     }
 
     fn write(&self, addr: u64, offset: usize, data: &[u8]) -> Result<()> {
-        self.copy_in(addr + offset as u64, data)
+        let target = addr
+            .checked_add(offset as u64)
+            .ok_or_else(|| MagnumError::InvalidArgument("write address + offset overflow".into()))?;
+        self.copy_in(target, data)
     }
 
     fn read(&self, addr: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
-        self.copy_out(addr + offset as u64, len)
+        let target = addr
+            .checked_add(offset as u64)
+            .ok_or_else(|| MagnumError::InvalidArgument("read address + offset overflow".into()))?;
+        self.copy_out(target, len)
     }
 
     /// Zero-heap-allocation stack-chunked copy between two local buffers in O(log N).
