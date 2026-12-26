@@ -241,23 +241,26 @@ fn replay_itf_trace(trace: &ItfTrace) {
 
     for (idx, qstate) in trace.states.iter().enumerate() {
         let act = &qstate["last_action"];
-        let kind = act["kind"].as_str().expect("missing last_action.kind");
-        let a1 = itf_as_u64(&act["arg1"]).unwrap();
-        let a2 = itf_as_u64(&act["arg2"]).unwrap();
-        let a3 = itf_as_u64(&act["arg3"]).unwrap();
-        let a4 = itf_as_u64(&act["arg4"]).unwrap();
+        let kind = parse_quint_tag(act);
+        let val = &act["value"];
 
         match kind {
             "Init" => {}
             "Tick" => {
-                machine.step(EngineAction::Tick { now_ns: a1 }).unwrap();
+                machine
+                    .step(EngineAction::Tick {
+                        now_ns: itf_as_u64(val).unwrap(),
+                    })
+                    .unwrap();
             }
             "SubmitTask" => {
-                let n_slices = a1;
+                let n_slices = itf_as_u64(&val["n_slices"]).unwrap();
+                let target_seg = itf_as_u64(&val["target_seg"]).unwrap();
+                let now_ns = itf_as_u64(&val["now_ns"]).unwrap();
                 let req = TransferRequest {
                     opcode: OpCode::Write,
                     source_addr: 0x1000,
-                    target_id: SegmentId(a3),
+                    target_id: SegmentId(target_seg),
                     target_addr: 0x2000,
                     length: n_slices * block_size,
                 };
@@ -266,16 +269,15 @@ fn replay_itf_trace(trace: &ItfTrace) {
                         batch_id,
                         requests: vec![req],
                         notification: None,
-                        now_ns: a2,
+                        now_ns,
                     })
                     .unwrap();
             }
             "CreateEndpoint" => {
-                // No SIEVE hack: Rust's real deterministic SIEVE algorithm is tested directly!
                 let path = PostPath {
-                    local_nic: NicId(a1 as usize),
-                    remote_segment: SegmentId(a3),
-                    remote_nic: NicId(a2 as usize),
+                    local_nic: NicId(itf_as_usize(&val["local_nic"]).unwrap()),
+                    remote_segment: SegmentId(itf_as_u64(&val["remote_seg"]).unwrap()),
+                    remote_nic: NicId(itf_as_usize(&val["remote_nic"]).unwrap()),
                 };
                 machine
                     .step(EngineAction::CreateEndpoint { path })
@@ -284,25 +286,25 @@ fn replay_itf_trace(trace: &ItfTrace) {
             "EndpointConnected" => {
                 machine
                     .step(EngineAction::EndpointConnected {
-                        ep_id: EndpointId(a1),
+                        ep_id: EndpointId(itf_as_u64(val).unwrap()),
                     })
                     .unwrap();
             }
             "EndpointConnectFailed" => {
                 machine
                     .step(EngineAction::EndpointConnectFailed {
-                        ep_id: EndpointId(a1),
-                        now_ns: a2,
+                        ep_id: EndpointId(itf_as_u64(&val["ep_id"]).unwrap()),
+                        now_ns: itf_as_u64(&val["now_ns"]).unwrap(),
                     })
                     .unwrap();
             }
             "ScheduleSlice" => {
                 let outcome = machine
                     .step(EngineAction::ScheduleSlice {
-                        slice_id: SliceId(a1),
-                        ep_id: EndpointId(a2),
-                        qp_index: a3 as usize,
-                        now_ns: a4,
+                        slice_id: SliceId(itf_as_u64(&val["slice_id"]).unwrap()),
+                        ep_id: EndpointId(itf_as_u64(&val["ep_id"]).unwrap()),
+                        qp_index: itf_as_usize(&val["qp_index"]).unwrap(),
+                        now_ns: itf_as_u64(&val["now_ns"]).unwrap(),
                     })
                     .unwrap();
                 assert!(outcome.scheduled, "step {idx}: ScheduleSlice must succeed");
@@ -310,46 +312,46 @@ fn replay_itf_trace(trace: &ItfTrace) {
             "CompleteSliceOk" => {
                 machine
                     .step(EngineAction::CompleteSliceOk {
-                        slice_id: SliceId(a1),
-                        now_ns: a2,
+                        slice_id: SliceId(itf_as_u64(&val["slice_id"]).unwrap()),
+                        now_ns: itf_as_u64(&val["now_ns"]).unwrap(),
                     })
                     .unwrap();
             }
             "CompleteSliceErr" => {
                 machine
                     .step(EngineAction::CompleteSliceErr {
-                        slice_id: SliceId(a1),
-                        is_flush: a2 != 0,
-                        now_ns: a3,
+                        slice_id: SliceId(itf_as_u64(&val["slice_id"]).unwrap()),
+                        is_flush: val["is_flush"].as_bool().unwrap(),
+                        now_ns: itf_as_u64(&val["now_ns"]).unwrap(),
                     })
                     .unwrap();
             }
             "TimeoutSlice" => {
                 machine
                     .step(EngineAction::TimeoutSlice {
-                        slice_id: SliceId(a1),
-                        now_ns: a2,
+                        slice_id: SliceId(itf_as_u64(&val["slice_id"]).unwrap()),
+                        now_ns: itf_as_u64(&val["now_ns"]).unwrap(),
                     })
                     .unwrap();
             }
             "ReclaimEndpoint" => {
                 machine
                     .step(EngineAction::ReclaimEndpoint {
-                        ep_id: EndpointId(a1),
+                        ep_id: EndpointId(itf_as_u64(val).unwrap()),
                     })
                     .unwrap();
             }
             "RailRecover" => {
                 machine
                     .step(EngineAction::RailRecover {
-                        remote_segment: SegmentId(a3),
-                        local_nic: NicId(a1 as usize),
-                        remote_nic: NicId(a2 as usize),
+                        remote_segment: SegmentId(itf_as_u64(&val["remote_seg"]).unwrap()),
+                        local_nic: NicId(itf_as_usize(&val["local_nic"]).unwrap()),
+                        remote_nic: NicId(itf_as_usize(&val["remote_nic"]).unwrap()),
                     })
                     .unwrap();
             }
             "RefreshPeerTopology" => {
-                machine.load_peer_topology(SegmentId(a1), &topo, &topo);
+                machine.load_peer_topology(SegmentId(itf_as_u64(val).unwrap()), &topo, &topo);
             }
             other => panic!("unknown Quint action kind: {other}"),
         }
@@ -536,75 +538,64 @@ fn quint_memory_registry_itf_traces_conform_to_rust() {
 
         // Map Quint abstract Addr (1, 2, 3) -> real allocated Rust u64 address
         let mut slot_addrs: BTreeMap<u64, u64> = BTreeMap::new();
+        // Track in-flight `RPublishing` entries (2-step in Quint, synchronous in Rust `allocate_local_memory`)
+        let mut pending_publish: BTreeMap<u64, bool> = BTreeMap::new();
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap();
-            let a2 = itf_as_u64(&act["arg2"]).unwrap();
-            let a3 = itf_as_u64(&act["arg3"]).unwrap();
+            let kind = parse_quint_tag(act);
+            let val = &act["value"];
 
             match kind {
                 "Init" | "BeginUnregister" | "PinBuffer" | "UnpinBuffer" => {}
-                "AllocateDirectOk" => {
+                "BeginRegister" => {
+                    let addr = itf_as_u64(&val["addr"]).unwrap();
+                    let staged = val["staged"].as_bool().unwrap();
+                    pending_publish.insert(addr, staged);
+                }
+                "FinishPublishOk" => {
+                    let slot = itf_as_u64(val).unwrap();
+                    let staged = pending_publish.remove(&slot).unwrap();
+                    let loc = if staged { "cuda:0" } else { "cpu:0" };
                     let addr = engine
                         .allocate_local_memory(
                             4096,
                             MemoryOptions {
-                                location: "cpu:0".into(),
+                                location: loc.into(),
                                 ..Default::default()
                             },
                         )
                         .unwrap();
-                    slot_addrs.insert(a1, addr);
+                    slot_addrs.insert(slot, addr);
                 }
-                "AllocateDirectRollback" => {
+                "FinishPublishRollback" => {
+                    let slot = itf_as_u64(val).unwrap();
+                    let staged = pending_publish.remove(&slot).unwrap();
+                    let loc = if staged { "cuda:0" } else { "cpu:0" };
                     control.set_fail_next_publish(1);
                     let res = engine.allocate_local_memory(
                         4096,
                         MemoryOptions {
-                            location: "cpu:0".into(),
+                            location: loc.into(),
                             ..Default::default()
                         },
                     );
                     control.set_fail_next_publish(0);
-                    assert!(res.is_err(), "step {step_idx}: expected rollback error");
-                }
-                "AllocateStagedOk" => {
-                    let addr = engine
-                        .allocate_local_memory(
-                            4096,
-                            MemoryOptions {
-                                location: "cuda:0".into(),
-                                ..Default::default()
-                            },
-                        )
-                        .unwrap();
-                    slot_addrs.insert(a1, addr);
-                }
-                "AllocateStagedRollback" => {
-                    control.set_fail_next_publish(1);
-                    let res = engine.allocate_local_memory(
-                        4096,
-                        MemoryOptions {
-                            location: "cuda:0".into(),
-                            ..Default::default()
-                        },
-                    );
-                    control.set_fail_next_publish(0);
-                    assert!(res.is_err(), "step {step_idx}: expected staged rollback error");
+                    assert!(res.is_err(), "step {step_idx}: expected publish rollback error");
                 }
                 "FinishUnregisterHcaErr" => {
-                    let addr = *slot_addrs.get(&a1).unwrap();
+                    let slot = itf_as_u64(val).unwrap();
+                    let addr = *slot_addrs.get(&slot).unwrap();
                     backend.configure_faults(|f| f.fail_next_dereg_mr = 1);
                     let res = engine.free_local_memory(addr);
                     backend.configure_faults(|f| f.fail_next_dereg_mr = 0);
                     assert!(res.is_err(), "step {step_idx}: expected HCA dereg error");
                 }
                 "FinishUnregisterOk" => {
-                    let addr = *slot_addrs.get(&a1).unwrap();
-                    let also_free = a2 != 0;
-                    let publish_ok = a3 != 0;
+                    let slot = itf_as_u64(&val["addr"]).unwrap();
+                    let also_free = val["also_free"].as_bool().unwrap();
+                    let publish_ok = val["publish_ok"].as_bool().unwrap();
+                    let addr = *slot_addrs.get(&slot).unwrap();
                     if !publish_ok {
                         control.set_fail_next_publish(1);
                     }
@@ -620,28 +611,34 @@ fn quint_memory_registry_itf_traces_conform_to_rust() {
                         assert!(res.is_err(), "step {step_idx}: expected publish error");
                     }
                     if also_free {
-                        slot_addrs.remove(&a1);
+                        slot_addrs.remove(&slot);
                     }
                 }
                 "FreeUnregistered" => {
-                    let addr = slot_addrs.remove(&a1).unwrap();
+                    let slot = itf_as_u64(val).unwrap();
+                    let addr = slot_addrs.remove(&slot).unwrap();
                     engine.free_local_memory(addr).unwrap();
                 }
                 other => panic!("unknown memory_registry action: {other}"),
             }
 
-            // Assert exact 1-to-1 state match with Quint after every step!
+            // Assert exact 1-to-1 state match with Quint for all committed entries!
             let q_mrs = itf_as_map(&qstate["hca_mrs"]).unwrap();
             let q_backing = itf_as_set(&qstate["backing_mem"]).unwrap();
             let q_reg = itf_as_map(&qstate["reg_state"]).unwrap();
 
+            let pending_mrs = pending_publish.len();
+            let pending_bufs: usize = pending_publish
+                .values()
+                .map(|&staged| if staged { 2 } else { 1 })
+                .sum();
             assert_eq!(
-                backend.live_mr_count(),
+                backend.live_mr_count() + pending_mrs,
                 q_mrs.len(),
                 "trace {seq} step {step_idx} ({kind}): live_mr_count mismatch"
             );
             assert_eq!(
-                memory.live_buffer_count(),
+                memory.live_buffer_count() + pending_bufs,
                 q_backing.len(),
                 "trace {seq} step {step_idx} ({kind}): live_buffer_count mismatch"
             );
@@ -652,8 +649,11 @@ fn quint_memory_registry_itf_traces_conform_to_rust() {
                     "trace {seq} step {step_idx} ({kind}): DMA UAF detected!"
                 );
             }
-            // Verify staging metadata matches Quint's `reg_state[a].staged`
+            // Verify staging metadata matches Quint's committed `reg_state[a].staged`
             for pair in q_reg {
+                if parse_quint_tag(&pair[1]["status"]) == "RPublishing" {
+                    continue;
+                }
                 let q_addr = itf_as_u64(&pair[0]).unwrap();
                 let staged = pair[1]["staged"].as_bool().unwrap();
                 let real_addr = *slot_addrs.get(&q_addr).unwrap();
@@ -747,8 +747,12 @@ fn quint_qp_lifecycle_itf_traces_conform_to_rust_backend() {
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let id = EndpointId(itf_as_u64(&act["arg1"]).unwrap());
+            let kind = parse_quint_tag(act);
+            let id = if kind == "Init" {
+                EndpointId(0)
+            } else {
+                EndpointId(itf_as_u64(&act["value"]).unwrap())
+            };
 
             match kind {
                 "Init" | "CreateInitiatorEp" => {}
@@ -1116,8 +1120,8 @@ fn quint_batch_lifecycle_itf_traces_conform_to_rust() {
             std::collections::BTreeMap::new();
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap();
+            let kind = parse_quint_tag(act);
+            let val = &act["value"];
             let now_ns = 11 + step_idx as u64;
 
             match kind {
@@ -1125,7 +1129,7 @@ fn quint_batch_lifecycle_itf_traces_conform_to_rust() {
                 "AllocBatch" => {
                     let bid = machine
                         .step(EngineAction::AllocateBatch {
-                            max_size: a1 as usize,
+                            max_size: itf_as_usize(val).unwrap(),
                         })
                         .unwrap()
                         .created_batch
@@ -1134,6 +1138,7 @@ fn quint_batch_lifecycle_itf_traces_conform_to_rust() {
                     task_to_slice.clear();
                 }
                 "SubmitTask" => {
+                    let tid = itf_as_u64(val).unwrap();
                     let bid = cur_batch.unwrap();
                     let out = machine
                         .step(EngineAction::SubmitTransfer {
@@ -1173,10 +1178,11 @@ fn quint_batch_lifecycle_itf_traces_conform_to_rust() {
                             now_ns,
                         })
                         .unwrap();
-                    task_to_slice.insert(a1, sid);
+                    task_to_slice.insert(tid, sid);
                 }
                 "ResolveTaskOk" => {
-                    let sid = task_to_slice[&a1];
+                    let tid = itf_as_u64(val).unwrap();
+                    let sid = task_to_slice[&tid];
                     machine
                         .step(EngineAction::CompleteSliceOk {
                             slice_id: sid,
@@ -1185,7 +1191,8 @@ fn quint_batch_lifecycle_itf_traces_conform_to_rust() {
                         .unwrap();
                 }
                 "ResolveTaskErr" => {
-                    let sid = task_to_slice[&a1];
+                    let tid = itf_as_u64(val).unwrap();
+                    let sid = task_to_slice[&tid];
                     machine
                         .step(EngineAction::CompleteSliceErr {
                             slice_id: sid,
@@ -1316,16 +1323,21 @@ fn quint_quota_scheduler_itf_traces_conform_to_rust() {
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap();
-            let a2 = itf_as_u64(&act["arg2"]).unwrap();
-            let a3 = itf_as_u64(&act["arg3"]).unwrap();
+            let kind = parse_quint_tag(act);
+            let val = &act["value"];
 
             match kind {
                 "Init" => {}
-                "Debit" => quota.debit(NicId(a1 as usize), a2),
-                "Credit" => quota.credit(NicId(a1 as usize), a2, Some(a3 as f64 / 1e6)),
-                "LoadTopology" => quota.load_topology(&make_topo(a1)),
+                "Debit" => quota.debit(
+                    NicId(itf_as_usize(&val["nic"]).unwrap()),
+                    itf_as_u64(&val["bytes"]).unwrap(),
+                ),
+                "Credit" => quota.credit(
+                    NicId(itf_as_usize(&val["nic"]).unwrap()),
+                    itf_as_u64(&val["bytes"]).unwrap(),
+                    Some(itf_as_u64(&val["observed_us"]).unwrap() as f64 / 1e6),
+                ),
+                "LoadTopology" => quota.load_topology(&make_topo(itf_as_u64(val).unwrap())),
                 other => panic!("unknown quota_scheduler action: {other}"),
             }
 
@@ -1384,24 +1396,33 @@ fn quint_segment_manager_itf_traces_conform_to_rust() {
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap();
-            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+            let kind = parse_quint_tag(act);
+            let val = &act["value"];
 
             match kind {
                 "Init" => {}
                 "OpenRemote" => {
-                    let id = mgr.open_remote(make_desc(a1));
-                    assert_eq!(id.0, a2, "trace {seq} step {step_idx}: open_remote id mismatch");
+                    let name = itf_as_u64(&val["name"]).unwrap();
+                    let returned_id = itf_as_u64(&val["returned_id"]).unwrap();
+                    let id = mgr.open_remote(make_desc(name));
+                    assert_eq!(
+                        id.0, returned_id,
+                        "trace {seq} step {step_idx}: open_remote id mismatch"
+                    );
                 }
                 "RefreshRemote" => {
-                    mgr.refresh_remote(SegmentId(a1), make_desc(a2)).unwrap();
+                    let id = itf_as_u64(&val["id"]).unwrap();
+                    let desc_name = itf_as_u64(&val["desc_name"]).unwrap();
+                    mgr.refresh_remote(SegmentId(id), make_desc(desc_name)).unwrap();
                 }
                 "RefreshRemoteMismatch" => {
-                    assert!(mgr.refresh_remote(SegmentId(a1), make_desc(a2)).is_err());
+                    let id = itf_as_u64(&val["id"]).unwrap();
+                    let desc_name = itf_as_u64(&val["desc_name"]).unwrap();
+                    assert!(mgr.refresh_remote(SegmentId(id), make_desc(desc_name)).is_err());
                 }
                 "CloseRemote" => {
-                    mgr.close_remote(SegmentId(a1)).unwrap();
+                    let id = itf_as_u64(val).unwrap();
+                    mgr.close_remote(SegmentId(id)).unwrap();
                 }
                 other => panic!("unknown segment_manager action: {other}"),
             }
@@ -1477,17 +1498,18 @@ fn quint_sim_network_itf_traces_conform_to_rust() {
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap();
-            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+            let kind = parse_quint_tag(act);
+            let val = &act["value"];
 
             match kind {
                 "Init" => {}
                 "RegisterRemoteMr" => {
-                    let perm = match a2 {
-                        0 => Permission::LocalReadWrite,
-                        1 => Permission::GlobalReadOnly,
-                        _ => Permission::GlobalReadWrite,
+                    let mr = itf_as_u64(&val["mr"]).unwrap();
+                    let perm = match parse_quint_tag(&val["perm"]) {
+                        "PLocalRW" => Permission::LocalReadWrite,
+                        "PGlobalRO" => Permission::GlobalReadOnly,
+                        "PGlobalRW" => Permission::GlobalReadWrite,
+                        other => panic!("unknown Perm tag: {other}"),
                     };
                     let addr = remote_mem.allocate(4096).unwrap();
                     let reg = remote_be
@@ -1500,15 +1522,21 @@ fn quint_sim_network_itf_traces_conform_to_rust() {
                             dmabuf: None,
                         })
                         .unwrap();
-                    remote_mrs.insert(a1, (addr, reg.rkeys[0]));
+                    remote_mrs.insert(mr, (addr, reg.rkeys[0]));
                 }
                 "FreeRemoteBuf" => {
-                    let (addr, _) = remote_mrs[&a1];
+                    let mr = itf_as_u64(val).unwrap();
+                    let (addr, _) = remote_mrs[&mr];
                     remote_mem.free(addr).unwrap();
                 }
                 "PostWr" => {
-                    let (target_addr, rkey) = remote_mrs.get(&a1).copied().unwrap_or((0xDEAD, 0));
-                    let opcode = if a2 == 0 { OpCode::Read } else { OpCode::Write };
+                    let mr = itf_as_u64(&val["mr"]).unwrap();
+                    let (target_addr, rkey) = remote_mrs.get(&mr).copied().unwrap_or((0xDEAD, 0));
+                    let opcode = match parse_quint_tag(&val["op"]) {
+                        "OpRead" => OpCode::Read,
+                        "OpWrite" => OpCode::Write,
+                        other => panic!("unknown Op tag: {other}"),
+                    };
                     let wid = next_wr;
                     next_wr += 1;
                     local_be
@@ -1679,18 +1707,21 @@ fn quint_queued_timeout_itf_traces_conform_to_rust() {
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap();
-            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+            let kind = parse_quint_tag(act);
+            let val = &act["value"];
 
             match kind {
                 "Init" => {}
                 "Tick" => {
                     machine
-                        .step(EngineAction::Tick { now_ns: a1 })
+                        .step(EngineAction::Tick {
+                            now_ns: itf_as_u64(val).unwrap(),
+                        })
                         .unwrap();
                 }
                 "SubmitSlice" => {
+                    let qsid = itf_as_u64(&val["sid"]).unwrap();
+                    let now_ns = itf_as_u64(&val["now_ns"]).unwrap();
                     let out = machine
                         .step(EngineAction::SubmitTransfer {
                             batch_id,
@@ -1702,14 +1733,16 @@ fn quint_queued_timeout_itf_traces_conform_to_rust() {
                                 length: 1024,
                             }],
                             notification: None,
-                            now_ns: a2,
+                            now_ns,
                         })
                         .unwrap();
-                    sid_map.insert(a1, out.created_slices[0]);
+                    sid_map.insert(qsid, out.created_slices[0]);
                     active_pins += 1;
                 }
                 "ScheduleSlice" => {
-                    let sid = sid_map[&a1];
+                    let qsid = itf_as_u64(&val["sid"]).unwrap();
+                    let now_ns = itf_as_u64(&val["now_ns"]).unwrap();
+                    let sid = sid_map[&qsid];
                     let ep = match cur_ep {
                         Some(e)
                             if machine
@@ -1738,16 +1771,18 @@ fn quint_queued_timeout_itf_traces_conform_to_rust() {
                             slice_id: sid,
                             ep_id: ep,
                             qp_index: 0,
-                            now_ns: a2,
+                            now_ns,
                         })
                         .unwrap();
                 }
                 "CompleteOk" => {
-                    let sid = sid_map[&a1];
+                    let qsid = itf_as_u64(&val["sid"]).unwrap();
+                    let now_ns = itf_as_u64(&val["now_ns"]).unwrap();
+                    let sid = sid_map[&qsid];
                     let out = machine
                         .step(EngineAction::CompleteSliceOk {
                             slice_id: sid,
-                            now_ns: a2,
+                            now_ns,
                         })
                         .unwrap();
                     if out.terminated_slice.is_some() {
@@ -1755,15 +1790,17 @@ fn quint_queued_timeout_itf_traces_conform_to_rust() {
                     }
                 }
                 "TimeoutSlice" => {
-                    let sid = sid_map[&a1];
+                    let qsid = itf_as_u64(&val["sid"]).unwrap();
+                    let now_ns = itf_as_u64(&val["now_ns"]).unwrap();
+                    let sid = sid_map[&qsid];
                     assert!(
-                        machine.timed_out_slice_ids(a2).contains(&sid),
+                        machine.timed_out_slice_ids(now_ns).contains(&sid),
                         "trace {seq} step {step_idx}: timed_out_slice_ids must include {sid:?}"
                     );
                     let out = machine
                         .step(EngineAction::TimeoutSlice {
                             slice_id: sid,
-                            now_ns: a2,
+                            now_ns,
                         })
                         .unwrap();
                     if out.terminated_slice.is_some() {
@@ -1869,35 +1906,39 @@ fn quint_sharded_cq_itf_traces_conform_to_rust() {
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap() as usize;
-            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+            let kind = parse_quint_tag(act);
+            let val = &act["value"];
 
             match kind {
                 "Init" => {}
                 "PushHwWc" => {
-                    let encoded = SliceId(((a1 as u64) << 48) | a2);
+                    let shard = itf_as_usize(&val["shard"]).unwrap();
+                    let wid = itf_as_u64(&val["wc_id"]).unwrap();
+                    let encoded = SliceId(((shard as u64) << 48) | wid);
                     mock.hw_cq.lock().unwrap().push_back(RdmaWorkCompletion {
                         slice_id: encoded,
                         status: WcStatus::Success,
                     });
                 }
                 "PollShardOk" => {
-                    let wcs = adapter.poll_cq(Some(a1), a2 as usize).unwrap();
+                    let shard = itf_as_usize(&val["shard"]).unwrap();
+                    let max_entries = itf_as_usize(&val["max_entries"]).unwrap();
+                    let wcs = adapter.poll_cq(Some(shard), max_entries).unwrap();
                     for wc in wcs {
                         let owner = (wc.slice_id.0 >> 48) as usize;
                         let local_id = wc.slice_id.0 & ((1u64 << 48) - 1);
-                        assert_eq!(owner, a1, "trace {seq} step {step_idx}: misrouted WC");
+                        assert_eq!(owner, shard, "trace {seq} step {step_idx}: misrouted WC");
                         assert!(
-                            delivered[a1].insert(local_id),
+                            delivered[shard].insert(local_id),
                             "trace {seq} step {step_idx}: duplicate WC {local_id}"
                         );
                     }
                 }
                 "PollShardInnerErr" => {
+                    let shard = itf_as_usize(val).unwrap();
                     *mock.fail_next_poll.lock().unwrap() = true;
                     // Only triggers error if inbox has < max_entries; use max_entries=64 to guarantee inner poll.
-                    assert!(adapter.poll_cq(Some(a1), 64).is_err());
+                    assert!(adapter.poll_cq(Some(shard), 64).is_err());
                 }
                 other => panic!("unknown sharded_cq action: {other}"),
             }
@@ -1915,6 +1956,145 @@ fn quint_sharded_cq_itf_traces_conform_to_rust() {
                     "trace {seq} step {step_idx} ({kind}): shard {s} delivered set mismatch"
                 );
             }
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+#[test]
+fn quint_worker_lease_itf_traces_conform_to_rust() {
+    use magnum::backend::sim::SimRdmaFabric;
+    use magnum::control::in_memory::InMemoryControlFabric;
+    use magnum::engine::ShardedWorkerGuard;
+    use magnum::types::RdmaParams;
+    use magnum::TransferEngine;
+
+    let Some((_tmp, traces)) = run_quint_spec_traces("worker_lease.qnt", "wlease", 4, 20) else {
+        return;
+    };
+
+    let mut replayed = 0usize;
+    for (seq, trace) in traces.iter().enumerate() {
+        let fabric = SimRdmaFabric::new();
+        let cp = InMemoryControlFabric::new();
+        let topo = Topology::synthetic(2, 1, 100);
+        let be = fabric.attach_node("wl-node", &topo);
+        let mut params = RdmaParams::default();
+        params.workers.num_workers = 2;
+        let engine = TransferEngine::builder(
+            "wl-node",
+            topo,
+            be.memory_space(),
+            be,
+            cp.attach_node("sim://wl-node:9000"),
+        )
+        .params(params)
+        .build()
+        .unwrap();
+
+        let mut guard: Option<ShardedWorkerGuard> = None;
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = parse_quint_tag(act);
+
+            match kind {
+                "Init" | "TrySpawnPartialErr" => {}
+                "TrySpawnOk" => {
+                    assert!(guard.is_none());
+                    let g = engine.start_workers().unwrap();
+                    // Second concurrent start_workers MUST be rejected while lease is held!
+                    assert!(engine.start_workers().is_err());
+                    guard = Some(g);
+                }
+                "DropGuard" => {
+                    drop(guard.take().expect("expected active ShardedWorkerGuard"));
+                }
+                other => panic!("unknown worker_lease action: {other}"),
+            }
+
+            let q_held = qstate["lease_held"].as_bool().unwrap();
+            assert_eq!(
+                guard.is_some(),
+                q_held,
+                "trace {seq} step {step_idx} ({kind}): worker lease mismatch"
+            );
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 1);
+}
+
+#[test]
+fn quint_bounded_pools_itf_traces_conform_to_rust() {
+    use magnum::backend::sim::SimRdmaFabric;
+    use magnum::control::in_memory::InMemoryControlFabric;
+    use magnum::engine::{HandshakeDriver, ThreadedHandshakeDriver};
+    use magnum::types::Notification;
+    use magnum::TransferEngine;
+
+    let Some((_tmp, traces)) = run_quint_spec_traces("bounded_pools.qnt", "bpools", 4, 25) else {
+        return;
+    };
+
+    let mut replayed = 0usize;
+    for (seq, trace) in traces.iter().enumerate() {
+        let fabric = SimRdmaFabric::new();
+        let cp = InMemoryControlFabric::new();
+        let topo = Topology::synthetic(1, 1, 100);
+        let be = fabric.attach_node("bp-node", &topo);
+        let engine = TransferEngine::builder(
+            "bp-node",
+            topo,
+            be.memory_space(),
+            be,
+            cp.attach_node("sim://bp-node:9000"),
+        )
+        .build()
+        .unwrap();
+        let mut hs_driver: Option<ThreadedHandshakeDriver> =
+            Some(ThreadedHandshakeDriver::with_capacity(2, 2));
+
+        for (step_idx, qstate) in trace.states.iter().enumerate() {
+            let act = &qstate["last_action"];
+            let kind = parse_quint_tag(act);
+
+            match kind {
+                "Init" | "CompleteHandshake" | "CacheChannel" | "ExportDmabufFd"
+                | "FinishDmabufReg" => {}
+                "EnqueueHandshake" => {
+                    if let Some(ref drv) = hs_driver {
+                        let _ = drv.drive(Box::new(|| {}));
+                    }
+                }
+                "DropHandshakePool" => {
+                    drop(hs_driver.take());
+                }
+                "SendNotif" => {
+                    engine
+                        .send_notification(
+                            magnum::types::LOCAL_SEGMENT_ID,
+                            Notification {
+                                name: format!("n-{step_idx}"),
+                                msg: "ok".into(),
+                            },
+                        )
+                        .unwrap();
+                }
+                "DrainNotifs" => {
+                    let drained = engine.receive_notifications().unwrap();
+                    assert!(!drained.is_empty());
+                }
+                other => panic!("unknown bounded_pools action: {other}"),
+            }
+
+            let q_alive = qstate["hs_pool_alive"].as_bool().unwrap();
+            assert_eq!(
+                hs_driver.is_some(),
+                q_alive,
+                "trace {seq} step {step_idx} ({kind}): hs_pool_alive mismatch"
+            );
         }
         replayed += 1;
     }

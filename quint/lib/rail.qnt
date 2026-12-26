@@ -68,14 +68,4 @@ module rail_lib {
         }
       }
     }
-
-  pure def railReset(r: RailRec): RailRec =
-    {
-      error_count: 0,
-      cooldown_ns: r.cooldown_ns,
-      last_error_ns: r.last_error_ns,
-      paused: false,
-      paused_at_ns: 0,
-      resume_at_ns: 0
-    }
 }

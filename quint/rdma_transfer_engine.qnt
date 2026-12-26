@@ -5,6 +5,7 @@
 // Imports pure SIEVE and RailMonitor transitions from `quint/lib/{sieve,rail}.qnt`
 // so there is a single source of truth across all specs.
 module rdma_transfer_engine {
+  import maps_lib.* from "./lib/maps"
   import rail_lib.* from "./lib/rail"
   import sieve_lib.* from "./lib/sieve"
 
@@ -91,14 +92,21 @@ module rdma_transfer_engine {
     next_endpoint_id: int
   }
 
-  // Recorded action for Model-Based Testing (ITF trace replay into Rust).
-  type ActionTag = {
-    kind: str,
-    arg1: int,
-    arg2: int,
-    arg3: int,
-    arg4: int
-  }
+  // Recorded action for Model-Based Testing (typed sum type, zero positional argN guessing).
+  type LastAction =
+    | Init
+    | Tick(int)
+    | SubmitTask({ n_slices: int, now_ns: int, target_seg: SegmentId })
+    | CreateEndpoint(Path)
+    | EndpointConnected(EndpointId)
+    | EndpointConnectFailed({ ep_id: EndpointId, now_ns: int })
+    | ScheduleSlice({ slice_id: SliceId, ep_id: EndpointId, qp_index: int, now_ns: int })
+    | CompleteSliceOk({ slice_id: SliceId, now_ns: int })
+    | CompleteSliceErr({ slice_id: SliceId, is_flush: bool, now_ns: int })
+    | TimeoutSlice({ slice_id: SliceId, now_ns: int })
+    | ReclaimEndpoint(EndpointId)
+    | RailRecover(Path)
+    | RefreshPeerTopology(SegmentId)
 
   // =========================================================================
   // Cohesive State Variables (grouped to minimize frame-condition noise)
@@ -113,7 +121,7 @@ module rdma_transfer_engine {
   var quota_active: NicId -> int
   var pending_handshakes: Set[EndpointId]
   var inflight_wrs: Set[SliceId]
-  var last_action: ActionTag
+  var last_action: LastAction
 
   // =========================================================================
   // Pure helpers
@@ -193,9 +201,6 @@ module rdma_transfer_engine {
         and eps.get(sl.get(sid).ep_id).path.local_nic == nic
     ).size() * SLICE_LEN
 
-  pure def removeEpKey(m: EndpointId -> EndpointRec, k: EndpointId): EndpointId -> EndpointRec =
-    m.keys().exclude(Set(k)).mapBy(id => m.get(id))
-
   // =========================================================================
   // Initialization
   // =========================================================================
@@ -210,7 +215,7 @@ module rdma_transfer_engine {
     quota_active' = initQuota,
     pending_handshakes' = Set(),
     inflight_wrs' = Set(),
-    last_action' = { kind: "Init", arg1: 0, arg2: 0, arg3: 0, arg4: 0 },
+    last_action' = Init,
   }
 
   // =========================================================================
@@ -229,7 +234,7 @@ module rdma_transfer_engine {
     quota_active' = quota_active,
     pending_handshakes' = pending_handshakes,
     inflight_wrs' = inflight_wrs,
-    last_action' = { kind: "Tick", arg1: now_ns + delta, arg2: 0, arg3: 0, arg4: 0 },
+    last_action' = Tick(now_ns + delta),
   }
 
   action submitTask(nSlices: int, targetSeg: SegmentId): bool = all {
@@ -271,7 +276,7 @@ module rdma_transfer_engine {
       quota_active' = quota_active,
       pending_handshakes' = pending_handshakes,
       inflight_wrs' = inflight_wrs,
-      last_action' = { kind: "SubmitTask", arg1: nSlices, arg2: now_ns, arg3: targetSeg, arg4: 0 },
+      last_action' = SubmitTask({ n_slices: nSlices, now_ns: now_ns, target_seg: targetSeg }),
     }
   }
 
@@ -297,13 +302,7 @@ module rdma_transfer_engine {
       quota_active' = quota_active,
       pending_handshakes' = pending_handshakes.union(Set(epId)),
       inflight_wrs' = inflight_wrs,
-      last_action' = {
-        kind: "CreateEndpoint",
-        arg1: path.local_nic,
-        arg2: path.remote_nic,
-        arg3: path.remote_seg,
-        arg4: 0
-      },
+      last_action' = CreateEndpoint(path),
     }
   }
 
@@ -323,7 +322,7 @@ module rdma_transfer_engine {
       quota_active' = quota_active,
       pending_handshakes' = pending_handshakes.exclude(Set(epId)),
       inflight_wrs' = inflight_wrs,
-      last_action' = { kind: "EndpointConnected", arg1: epId, arg2: 0, arg3: 0, arg4: 0 },
+      last_action' = EndpointConnected(epId),
     }
   }
 
@@ -343,7 +342,7 @@ module rdma_transfer_engine {
       quota_active' = quota_active,
       pending_handshakes' = pending_handshakes.exclude(Set(epId)),
       inflight_wrs' = inflight_wrs,
-      last_action' = { kind: "EndpointConnectFailed", arg1: epId, arg2: now_ns, arg3: 0, arg4: 0 },
+      last_action' = EndpointConnectFailed({ ep_id: epId, now_ns: now_ns }),
     }
   }
 
@@ -379,7 +378,7 @@ module rdma_transfer_engine {
         quota_active' = quota_active.put(nic, quota_active.get(nic) + SLICE_LEN),
         pending_handshakes' = pending_handshakes,
         inflight_wrs' = inflight_wrs.union(Set(sid)),
-        last_action' = { kind: "ScheduleSlice", arg1: sid, arg2: epId, arg3: qp, arg4: now_ns },
+        last_action' = ScheduleSlice({ slice_id: sid, ep_id: epId, qp_index: qp, now_ns: now_ns }),
       }
     }
   }
@@ -409,7 +408,7 @@ module rdma_transfer_engine {
         quota_active' = quota_active.put(nic, quota_active.get(nic) - SLICE_LEN),
         pending_handshakes' = pending_handshakes,
         inflight_wrs' = inflight_wrs.exclude(Set(sid)),
-        last_action' = { kind: "CompleteSliceOk", arg1: sid, arg2: now_ns, arg3: 0, arg4: 0 },
+        last_action' = CompleteSliceOk({ slice_id: sid, now_ns: now_ns }),
       }
     }
   }
@@ -451,13 +450,7 @@ module rdma_transfer_engine {
         quota_active' = quota_active.put(nic, quota_active.get(nic) - SLICE_LEN),
         pending_handshakes' = pending_handshakes,
         inflight_wrs' = inflight_wrs.exclude(Set(sid)),
-        last_action' = {
-          kind: "CompleteSliceErr",
-          arg1: sid,
-          arg2: if (isFlush) 1 else 0,
-          arg3: now_ns,
-          arg4: 0
-        },
+        last_action' = CompleteSliceErr({ slice_id: sid, is_flush: isFlush, now_ns: now_ns }),
       }
     }
   }
@@ -481,7 +474,7 @@ module rdma_transfer_engine {
         quota_active' = quota_active,
         pending_handshakes' = pending_handshakes,
         inflight_wrs' = inflight_wrs,
-        last_action' = { kind: "TimeoutSlice", arg1: sid, arg2: now_ns, arg3: 0, arg4: 0 },
+        last_action' = TimeoutSlice({ slice_id: sid, now_ns: now_ns }),
       } else {
         val ep = endpoints.get(sl.ep_id)
         val nextDepth = ep.qp_wr_depth.put(sl.qp_index, ep.qp_wr_depth.get(sl.qp_index) - 1)
@@ -503,7 +496,7 @@ module rdma_transfer_engine {
           quota_active' = quota_active.put(nic, quota_active.get(nic) - SLICE_LEN),
           pending_handshakes' = pending_handshakes,
           inflight_wrs' = inflight_wrs.exclude(Set(sid)),
-          last_action' = { kind: "TimeoutSlice", arg1: sid, arg2: now_ns, arg3: 0, arg4: 0 },
+          last_action' = TimeoutSlice({ slice_id: sid, now_ns: now_ns }),
         }
       }
     }
@@ -521,13 +514,13 @@ module rdma_transfer_engine {
       ids' = ids,
       tasks' = tasks,
       slices' = slices,
-      endpoints' = removeEpKey(endpoints, epId),
+      endpoints' = mapRemove(endpoints, epId),
       sieve' = sieveReclaim(sieve, epId),
       rails' = rails,
       quota_active' = quota_active,
       pending_handshakes' = pending_handshakes,
       inflight_wrs' = inflight_wrs,
-      last_action' = { kind: "ReclaimEndpoint", arg1: epId, arg2: 0, arg3: 0, arg4: 0 },
+      last_action' = ReclaimEndpoint(epId),
     }
   }
 
@@ -544,13 +537,7 @@ module rdma_transfer_engine {
     quota_active' = quota_active,
     pending_handshakes' = pending_handshakes,
     inflight_wrs' = inflight_wrs,
-    last_action' = {
-      kind: "RailRecover",
-      arg1: path.local_nic,
-      arg2: path.remote_nic,
-      arg3: path.remote_seg,
-      arg4: 0
-    },
+    last_action' = RailRecover(path),
   }
 
   // Refresh topology for peer `seg` without disturbing active cooldowns or other peers' rails.
@@ -566,7 +553,7 @@ module rdma_transfer_engine {
     quota_active' = quota_active,
     pending_handshakes' = pending_handshakes,
     inflight_wrs' = inflight_wrs,
-    last_action' = { kind: "RefreshPeerTopology", arg1: seg, arg2: 0, arg3: 0, arg4: 0 },
+    last_action' = RefreshPeerTopology(seg),
   }
 
   // =========================================================================

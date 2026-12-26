@@ -16,11 +16,11 @@ module sharded_cq {
     shard: ShardId
   }
 
-  type ActionTag = {
-    kind: str,
-    arg1: int,
-    arg2: int
-  }
+  type LastAction =
+    | Init
+    | PushHwWc({ shard: ShardId, wc_id: WcId })
+    | PollShardOk({ shard: ShardId, max_entries: int })
+    | PollShardInnerErr(ShardId)
 
   pure val SHARDS: Set[ShardId] = Set(0, 1)
 
@@ -28,14 +28,14 @@ module sharded_cq {
   var hw_cq: List[WcRec]
   var inboxes: ShardId -> List[WcRec]
   var delivered: ShardId -> Set[WcId]
-  var last_action: ActionTag
+  var last_action: LastAction
 
   action init = all {
     next_wc_id' = 1,
     hw_cq' = [],
     inboxes' = Map(0 -> [], 1 -> []),
     delivered' = Map(0 -> Set(), 1 -> Set()),
-    last_action' = { kind: "Init", arg1: 0, arg2: 0 },
+    last_action' = Init,
   }
 
   action pushHwWc(shard: ShardId): bool = all {
@@ -47,7 +47,7 @@ module sharded_cq {
       hw_cq' = hw_cq.append({ id: wid, shard: shard }),
       inboxes' = inboxes,
       delivered' = delivered,
-      last_action' = { kind: "PushHwWc", arg1: shard, arg2: wid },
+      last_action' = PushHwWc({ shard: shard, wc_id: wid }),
     }
   }
 
@@ -80,7 +80,7 @@ module sharded_cq {
         .put(shard, inboxLeft.concat(hwSpillMe))
         .put(otherShard, inboxes.get(otherShard).concat(hwForOther)),
       delivered' = delivered.put(shard, newDelivIds),
-      last_action' = { kind: "PollShardOk", arg1: shard, arg2: maxEntries },
+      last_action' = PollShardOk({ shard: shard, max_entries: maxEntries }),
     }
   }
 
@@ -91,7 +91,7 @@ module sharded_cq {
     hw_cq' = hw_cq,
     inboxes' = inboxes,
     delivered' = delivered,
-    last_action' = { kind: "PollShardInnerErr", arg1: shard, arg2: 0 },
+    last_action' = PollShardInnerErr(shard),
   }
 
   action step = any {

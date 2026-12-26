@@ -1,6 +1,10 @@
 // Formal specification of Queued & Inflight slice timeout & pin conservation
 // (`src/protocol/machine.rs`).
 //
+// Intentional scope: kept compact and independent of full `rdma_transfer_engine.qnt`
+// so Apalache symbolic verification (`quint verify --max-steps=8`) can exhaustively
+// prove timeout + pin conservation without state-space blowup.
+//
 // Guards:
 //   1. BOTH `SQueued` and `SInflight` slices time out once `now_ns - enqueue_ts >= TIMEOUT_NS`
 //      (so an unroutable or handshake-stalled slice can NEVER wedge a batch or leak buffer pins).
@@ -22,11 +26,13 @@ module queued_timeout {
     enqueue_ts: int
   }
 
-  type ActionTag = {
-    kind: str,
-    arg1: int,
-    arg2: int
-  }
+  type LastAction =
+    | Init
+    | Tick(int)
+    | SubmitSlice({ sid: SliceId, now_ns: int })
+    | ScheduleSlice({ sid: SliceId, now_ns: int })
+    | CompleteOk({ sid: SliceId, now_ns: int })
+    | TimeoutSlice({ sid: SliceId, now_ns: int })
 
   pure val TIMEOUT_NS: int = 10
   pure val MAX_SLICES: int = 3
@@ -36,7 +42,7 @@ module queued_timeout {
   var slices: SliceId -> SliceRec
   var active_pins: int
   var ep_inflight: int
-  var last_action: ActionTag
+  var last_action: LastAction
 
   action init = all {
     now_ns' = 1,
@@ -44,7 +50,7 @@ module queued_timeout {
     slices' = Map(),
     active_pins' = 0,
     ep_inflight' = 0,
-    last_action' = { kind: "Init", arg1: 0, arg2: 0 },
+    last_action' = Init,
   }
 
   action tick(delta: int): bool = all {
@@ -54,7 +60,7 @@ module queued_timeout {
     slices' = slices,
     active_pins' = active_pins,
     ep_inflight' = ep_inflight,
-    last_action' = { kind: "Tick", arg1: now_ns + delta, arg2: 0 },
+    last_action' = Tick(now_ns + delta),
   }
 
   action submitSlice: bool = all {
@@ -66,7 +72,7 @@ module queued_timeout {
       slices' = slices.put(sid, { state: SQueued, enqueue_ts: now_ns }),
       active_pins' = active_pins + 1,
       ep_inflight' = ep_inflight,
-      last_action' = { kind: "SubmitSlice", arg1: sid, arg2: now_ns },
+      last_action' = SubmitSlice({ sid: sid, now_ns: now_ns }),
     }
   }
 
@@ -78,7 +84,7 @@ module queued_timeout {
     slices' = slices.put(sid, { ...slices.get(sid), state: SInflight }),
     active_pins' = active_pins,
     ep_inflight' = ep_inflight + 1,
-    last_action' = { kind: "ScheduleSlice", arg1: sid, arg2: now_ns },
+    last_action' = ScheduleSlice({ sid: sid, now_ns: now_ns }),
   }
 
   action completeOk(sid: SliceId): bool = all {
@@ -89,7 +95,7 @@ module queued_timeout {
     slices' = slices.put(sid, { ...slices.get(sid), state: SCompleted }),
     active_pins' = active_pins - 1,
     ep_inflight' = ep_inflight - 1,
-    last_action' = { kind: "CompleteOk", arg1: sid, arg2: now_ns },
+    last_action' = CompleteOk({ sid: sid, now_ns: now_ns }),
   }
 
   action timeoutSlice(sid: SliceId): bool = all {
@@ -103,7 +109,7 @@ module queued_timeout {
       slices' = slices.put(sid, { ...sl, state: STimeout }),
       active_pins' = active_pins - 1,
       ep_inflight' = if (sl.state == SInflight) ep_inflight - 1 else ep_inflight,
-      last_action' = { kind: "TimeoutSlice", arg1: sid, arg2: now_ns },
+      last_action' = TimeoutSlice({ sid: sid, now_ns: now_ns }),
     }
   }
 

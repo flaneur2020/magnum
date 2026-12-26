@@ -9,6 +9,7 @@
 //      freed or MR permissions/keys fail (never silently dropped).
 //   3. Duplicate `createEndpoint` for an existing `ep_id` is rejected.
 module sim_network {
+  import maps_lib.* from "./lib/maps"
 
   type MrId = int
   type WrId = int
@@ -26,18 +27,19 @@ module sim_network {
     | WcOk
     | WcErr
 
-  type ActionTag = {
-    kind: str,
-    arg1: int,
-    arg2: int
-  }
+  type LastAction =
+    | Init
+    | RegisterRemoteMr({ mr: MrId, perm: Perm })
+    | FreeRemoteBuf(MrId)
+    | PostWr({ mr: MrId, op: Op })
+    | DeliverWr({ wid: WrId, ok: bool })
 
   var remote_mr_perm: MrId -> Perm
   var remote_buf_live: Set[MrId]
   var inflight_wrs: WrId -> { mr: MrId, op: Op }
   var completed_wrs: WrId -> WcKind
   var next_wr_id: WrId
-  var last_action: ActionTag
+  var last_action: LastAction
 
   pure def permAllows(p: Perm, op: Op): bool =
     match op {
@@ -51,22 +53,18 @@ module sim_network {
     inflight_wrs' = Map(),
     completed_wrs' = Map(),
     next_wr_id' = 1,
-    last_action' = { kind: "Init", arg1: 0, arg2: 0 },
+    last_action' = Init,
   }
 
-  action registerRemoteMr(mr: MrId, permCode: int): bool = all {
+  action registerRemoteMr(mr: MrId, p: Perm): bool = all {
     Set(1, 2).contains(mr),
     not(remote_mr_perm.keys().contains(mr)),
-    Set(0, 1, 2).contains(permCode),
-    val p = if (permCode == 0) PLocalRW else if (permCode == 1) PGlobalRO else PGlobalRW
-    all {
-      remote_mr_perm' = remote_mr_perm.put(mr, p),
-      remote_buf_live' = remote_buf_live.union(Set(mr)),
-      inflight_wrs' = inflight_wrs,
-      completed_wrs' = completed_wrs,
-      next_wr_id' = next_wr_id,
-      last_action' = { kind: "RegisterRemoteMr", arg1: mr, arg2: permCode },
-    }
+    remote_mr_perm' = remote_mr_perm.put(mr, p),
+    remote_buf_live' = remote_buf_live.union(Set(mr)),
+    inflight_wrs' = inflight_wrs,
+    completed_wrs' = completed_wrs,
+    next_wr_id' = next_wr_id,
+    last_action' = RegisterRemoteMr({ mr: mr, perm: p }),
   }
 
   action freeRemoteBuf(mr: MrId): bool = all {
@@ -76,14 +74,12 @@ module sim_network {
     inflight_wrs' = inflight_wrs,
     completed_wrs' = completed_wrs,
     next_wr_id' = next_wr_id,
-    last_action' = { kind: "FreeRemoteBuf", arg1: mr, arg2: 0 },
+    last_action' = FreeRemoteBuf(mr),
   }
 
-  action postWr(mr: MrId, opCode: int): bool = all {
+  action postWr(mr: MrId, op: Op): bool = all {
     remote_mr_perm.keys().contains(mr),
-    Set(0, 1).contains(opCode),
     inflight_wrs.keys().size() < 4,
-    val op = if (opCode == 0) OpRead else OpWrite
     val wid = next_wr_id
     all {
       remote_mr_perm' = remote_mr_perm,
@@ -91,7 +87,7 @@ module sim_network {
       inflight_wrs' = inflight_wrs.put(wid, { mr: mr, op: op }),
       completed_wrs' = completed_wrs,
       next_wr_id' = next_wr_id + 1,
-      last_action' = { kind: "PostWr", arg1: mr, arg2: opCode },
+      last_action' = PostWr({ mr: mr, op: op }),
     }
   }
 
@@ -103,22 +99,21 @@ module sim_network {
         and permAllows(remote_mr_perm.get(w.mr), w.op)
         and remote_buf_live.contains(w.mr)
     val outcome = if (allowed) WcOk else WcErr
-    val rem = inflight_wrs.keys().exclude(Set(wid))
     all {
       remote_mr_perm' = remote_mr_perm,
       remote_buf_live' = remote_buf_live,
-      inflight_wrs' = rem.mapBy(k => inflight_wrs.get(k)),
+      inflight_wrs' = mapRemove(inflight_wrs, wid),
       completed_wrs' = completed_wrs.put(wid, outcome),
       next_wr_id' = next_wr_id,
-      last_action' = { kind: "DeliverWr", arg1: wid, arg2: if (allowed) 1 else 0 },
+      last_action' = DeliverWr({ wid: wid, ok: allowed }),
     }
   }
 
   action step = any {
     all {
       nondet mr = Set(1, 2).oneOf()
-      nondet permCode = Set(0, 1, 2).oneOf()
-      registerRemoteMr(mr, permCode)
+      nondet p = Set(PLocalRW, PGlobalRO, PGlobalRW).oneOf()
+      registerRemoteMr(mr, p)
     },
     all {
       remote_buf_live.size() > 0,
@@ -127,8 +122,8 @@ module sim_network {
     },
     all {
       nondet mr = Set(1, 2).oneOf()
-      nondet opCode = Set(0, 1).oneOf()
-      postWr(mr, opCode)
+      nondet op = Set(OpRead, OpWrite).oneOf()
+      postWr(mr, op)
     },
     all {
       inflight_wrs.keys().size() > 0,
@@ -151,11 +146,11 @@ module sim_network {
 
   run readOnlyRejectsWriteAndFreedBufProducesWcErrTest = {
     init
-      .then(registerRemoteMr(1, 1)) // GlobalReadOnly
-      .then(postWr(1, 1))           // OpWrite -> must fail with WcErr
+      .then(registerRemoteMr(1, PGlobalRO))
+      .then(postWr(1, OpWrite))
       .then(deliverWr(1))
       .expect(completed_wrs.get(1) == WcErr and all_invariants)
-      .then(postWr(1, 0))           // OpRead -> buffer freed before delivery -> WcErr (not dropped)
+      .then(postWr(1, OpRead))
       .then(freeRemoteBuf(1))
       .then(deliverWr(2))
       .expect(completed_wrs.get(2) == WcErr and all_invariants)

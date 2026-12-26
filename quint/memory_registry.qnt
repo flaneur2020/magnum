@@ -1,17 +1,20 @@
 // Formal specification of `magnum`'s MemoryRegistry lifecycle (`src/engine/memory_registry.rs`).
 //
-// Models host/GPU allocation, direct & host-staged RDMA MR registration with RAII rollback,
+// Models host/GPU allocation, two-step RDMA MR registration (`RPublishing` -> `RActive` or rollback),
 // serialized concurrent unregistration, transient HCA deregistration failures, control-plane
 // publish failures, and safe backing-memory deallocation—proving:
 //   1. Zero DMA Use-After-Free (`inv_no_dma_uaf`)
 //   2. Zero HCA MR leaks (`inv_mr_registry_bijection`)
 //   3. Zero companion host staging-buffer leaks (`inv_staging_conservation`)
+//   4. Uncommitted `RPublishing` registrations block pinning and unregistration (`inv_pinned_buffers_active`)
 module memory_registry {
+  import maps_lib.* from "./lib/maps"
 
   type Addr = int
   type MrHandle = int
 
   type RegStatus =
+    | RPublishing
     | RActive
     | RUnregistering
 
@@ -21,23 +24,22 @@ module memory_registry {
     status: RegStatus
   }
 
-  type ActionTag = {
-    kind: str,
-    arg1: int,
-    arg2: int,
-    arg3: int
-  }
+  type LastAction =
+    | Init
+    | BeginRegister({ addr: Addr, staged: bool })
+    | FinishPublishOk(Addr)
+    | FinishPublishRollback(Addr)
+    | PinBuffer(Addr)
+    | UnpinBuffer(Addr)
+    | BeginUnregister(Addr)
+    | FinishUnregisterHcaErr(Addr)
+    | FinishUnregisterOk({ addr: Addr, also_free: bool, publish_ok: bool })
+    | FreeUnregistered(Addr)
 
   pure val USER_ADDRS: Set[Addr] = Set(1, 2, 3)
   pure val STAGING_OFFSET: int = 10
 
   pure def stagingAddr(a: Addr): Addr = a + STAGING_OFFSET
-
-  pure def removeMrKey(m: MrHandle -> Addr, k: MrHandle): MrHandle -> Addr =
-    m.keys().exclude(Set(k)).mapBy(x => m.get(x))
-
-  pure def removeRegKey(m: Addr -> RegEntry, k: Addr): Addr -> RegEntry =
-    m.keys().exclude(Set(k)).mapBy(x => m.get(x))
 
   // =========================================================================
   // State variables
@@ -48,7 +50,7 @@ module memory_registry {
   var reg_state: Addr -> RegEntry
   var pins: Addr -> int
   var published: Set[Addr]
-  var last_action: ActionTag
+  var last_action: LastAction
 
   action init = all {
     next_mr' = 1,
@@ -57,80 +59,69 @@ module memory_registry {
     reg_state' = Map(),
     pins' = USER_ADDRS.mapBy(_ => 0),
     published' = Set(),
-    last_action' = { kind: "Init", arg1: 0, arg2: 0, arg3: 0 },
+    last_action' = Init,
   }
 
   // =========================================================================
   // Actions
   // =========================================================================
 
-  // Allocate & directly register user buffer `a` (success path).
-  action allocateDirectOk(a: Addr): bool = all {
+  // Phase 1 of registration: allocate backing memory (+ optional staging), register HCA MR,
+  // and enter `RPublishing` (blocks concurrent `pinBuffer` and `beginUnregister` until published).
+  action beginRegister(a: Addr, staged: bool): bool = all {
     USER_ADDRS.contains(a),
     not(backing_mem.contains(a)),
     not(reg_state.keys().contains(a)),
-    val h = next_mr
-    all {
-      next_mr' = next_mr + 1,
-      backing_mem' = backing_mem.union(Set(a)),
-      hca_mrs' = hca_mrs.put(h, a),
-      reg_state' = reg_state.put(a, { handle: h, staged: false, status: RActive }),
-      pins' = pins,
-      published' = published.union(Set(a)),
-      last_action' = { kind: "AllocateDirectOk", arg1: a, arg2: 0, arg3: 0 },
-    }
-  }
-
-  // Allocate & directly register `a`, but HCA register or publish_segment fails:
-  // RegistrationGuard rolls back MR and `allocate` frees `a`.
-  action allocateDirectRollback(a: Addr): bool = all {
-    USER_ADDRS.contains(a),
-    not(backing_mem.contains(a)),
-    not(reg_state.keys().contains(a)),
-    next_mr' = next_mr,
-    backing_mem' = backing_mem,
-    hca_mrs' = hca_mrs,
-    reg_state' = reg_state,
-    pins' = pins,
-    published' = published,
-    last_action' = { kind: "AllocateDirectRollback", arg1: a, arg2: 0, arg3: 0 },
-  }
-
-  // Allocate GPU buffer `a` with companion NUMA-local host staging buffer `a + 10` (success path).
-  action allocateStagedOk(a: Addr): bool = all {
-    USER_ADDRS.contains(a),
-    not(backing_mem.contains(a)),
-    not(backing_mem.contains(stagingAddr(a))),
-    not(reg_state.keys().contains(a)),
+    (staged implies not(backing_mem.contains(stagingAddr(a)))),
     val h = next_mr
     val stg = stagingAddr(a)
+    val mrAddr = if (staged) stg else a
+    val allocSet = if (staged) Set(a, stg) else Set(a)
     all {
       next_mr' = next_mr + 1,
-      backing_mem' = backing_mem.union(Set(a, stg)),
-      hca_mrs' = hca_mrs.put(h, stg),
-      reg_state' = reg_state.put(a, { handle: h, staged: true, status: RActive }),
+      backing_mem' = backing_mem.union(allocSet),
+      hca_mrs' = hca_mrs.put(h, mrAddr),
+      reg_state' = reg_state.put(a, { handle: h, staged: staged, status: RPublishing }),
       pins' = pins,
-      published' = published.union(Set(a)),
-      last_action' = { kind: "AllocateStagedOk", arg1: a, arg2: 0, arg3: 0 },
+      published' = published,
+      last_action' = BeginRegister({ addr: a, staged: staged }),
     }
   }
 
-  // Allocate staged GPU buffer `a`, but HCA register or publish_segment fails:
-  // RegistrationGuard deregisters MR & frees staging buffer; `allocate` frees `a`.
-  action allocateStagedRollback(a: Addr): bool = all {
-    USER_ADDRS.contains(a),
-    not(backing_mem.contains(a)),
-    not(reg_state.keys().contains(a)),
-    next_mr' = next_mr,
-    backing_mem' = backing_mem,
-    hca_mrs' = hca_mrs,
-    reg_state' = reg_state,
-    pins' = pins,
-    published' = published,
-    last_action' = { kind: "AllocateStagedRollback", arg1: a, arg2: 0, arg3: 0 },
+  // Phase 2a: `publish_segment` succeeds -> mark `RActive` and visible to transfers/unregister.
+  action finishPublishOk(a: Addr): bool = all {
+    reg_state.keys().contains(a),
+    val entry = reg_state.get(a)
+    all {
+      entry.status == RPublishing,
+      next_mr' = next_mr,
+      backing_mem' = backing_mem,
+      hca_mrs' = hca_mrs,
+      reg_state' = reg_state.put(a, { ...entry, status: RActive }),
+      pins' = pins,
+      published' = published.union(Set(a)),
+      last_action' = FinishPublishOk(a),
+    }
   }
 
-  // Active transfer slice pins a registered buffer (blocks unregister/free until terminal).
+  // Phase 2b: `publish_segment` fails -> RegistrationGuard deregisters MR & frees staging + user buf.
+  action finishPublishRollback(a: Addr): bool = all {
+    reg_state.keys().contains(a),
+    val entry = reg_state.get(a)
+    val freedSet = if (entry.staged) Set(a, stagingAddr(a)) else Set(a)
+    all {
+      entry.status == RPublishing,
+      next_mr' = next_mr,
+      backing_mem' = backing_mem.exclude(freedSet),
+      hca_mrs' = mapRemove(hca_mrs, entry.handle),
+      reg_state' = mapRemove(reg_state, a),
+      pins' = pins,
+      published' = published,
+      last_action' = FinishPublishRollback(a),
+    }
+  }
+
+  // Active transfer slice pins a registered, committed (`RActive`) buffer.
   action pinBuffer(a: Addr): bool = all {
     reg_state.keys().contains(a),
     reg_state.get(a).status == RActive,
@@ -141,7 +132,7 @@ module memory_registry {
     reg_state' = reg_state,
     pins' = pins.put(a, pins.get(a) + 1),
     published' = published,
-    last_action' = { kind: "PinBuffer", arg1: a, arg2: 0, arg3: 0 },
+    last_action' = PinBuffer(a),
   }
 
   // Terminal slice releases its pin on buffer `a`.
@@ -154,10 +145,10 @@ module memory_registry {
     reg_state' = reg_state,
     pins' = pins.put(a, pins.get(a) - 1),
     published' = published,
-    last_action' = { kind: "UnpinBuffer", arg1: a, arg2: 0, arg3: 0 },
+    last_action' = UnpinBuffer(a),
   }
 
-  // Phase 1 of unregister: atomically claim `RUnregistering` only when `pins == 0`.
+  // Phase 1 of unregister: atomically claim `RUnregistering` only when `RActive` and `pins == 0`.
   action beginUnregister(a: Addr): bool = all {
     reg_state.keys().contains(a),
     pins.get(a) == 0,
@@ -170,7 +161,7 @@ module memory_registry {
       reg_state' = reg_state.put(a, { ...entry, status: RUnregistering }),
       pins' = pins,
       published' = published,
-      last_action' = { kind: "BeginUnregister", arg1: a, arg2: 0, arg3: 0 },
+      last_action' = BeginUnregister(a),
     }
   }
 
@@ -186,12 +177,11 @@ module memory_registry {
       reg_state' = reg_state.put(a, { ...entry, status: RActive }),
       pins' = pins,
       published' = published,
-      last_action' = { kind: "FinishUnregisterHcaErr", arg1: a, arg2: 0, arg3: 0 },
+      last_action' = FinishUnregisterHcaErr(a),
     }
   }
 
-  // Phase 2b: HCA deregister succeeds -> remove MR & staging buffer; optionally also free `a`
-  // (modeling `free()` which frees `a` even if `publish_segment` fails!).
+  // Phase 2b: HCA deregister succeeds -> remove MR & staging buffer; optionally also free `a`.
   action finishUnregisterOk(a: Addr, alsoFree: bool, publishOk: bool): bool = all {
     reg_state.keys().contains(a),
     val entry = reg_state.get(a)
@@ -204,16 +194,11 @@ module memory_registry {
       entry.status == RUnregistering,
       next_mr' = next_mr,
       backing_mem' = backing_mem.exclude(freedSet),
-      hca_mrs' = removeMrKey(hca_mrs, entry.handle),
-      reg_state' = removeRegKey(reg_state, a),
+      hca_mrs' = mapRemove(hca_mrs, entry.handle),
+      reg_state' = mapRemove(reg_state, a),
       pins' = pins,
       published' = if (publishOk) published.exclude(Set(a)) else published,
-      last_action' = {
-        kind: "FinishUnregisterOk",
-        arg1: a,
-        arg2: if (alsoFree) 1 else 0,
-        arg3: if (publishOk) 1 else 0
-      },
+      last_action' = FinishUnregisterOk({ addr: a, also_free: alsoFree, publish_ok: publishOk }),
     }
   }
 
@@ -228,16 +213,16 @@ module memory_registry {
     reg_state' = reg_state,
     pins' = pins,
     published' = published,
-    last_action' = { kind: "FreeUnregistered", arg1: a, arg2: 0, arg3: 0 },
+    last_action' = FreeUnregistered(a),
   }
 
   action step = any {
     nondet a = USER_ADDRS.oneOf()
     any {
-      allocateDirectOk(a),
-      allocateDirectRollback(a),
-      allocateStagedOk(a),
-      allocateStagedRollback(a),
+      beginRegister(a, false),
+      beginRegister(a, true),
+      finishPublishOk(a),
+      finishPublishRollback(a),
       pinBuffer(a),
       unpinBuffer(a),
       beginUnregister(a),
@@ -254,11 +239,9 @@ module memory_registry {
   // Safety Invariants
   // =========================================================================
 
-  // 1. DMA Use-After-Free impossibility: every live HCA MR points to live backing memory.
   val inv_no_dma_uaf: bool =
     hca_mrs.keys().forall(h => backing_mem.contains(hca_mrs.get(h)))
 
-  // 2. Bijection between `reg_state` and `hca_mrs` (zero leaked HCA MRs).
   val inv_mr_registry_bijection: bool = all {
     reg_state.keys().forall(a => {
       val e = reg_state.get(a)
@@ -268,18 +251,16 @@ module memory_registry {
     hca_mrs.keys().size() == reg_state.keys().size()
   }
 
-  // 3. Companion staging-buffer conservation (zero leaked staging buffers).
   val inv_staging_conservation: bool =
     USER_ADDRS.forall(a =>
       backing_mem.contains(stagingAddr(a))
         == (reg_state.keys().contains(a) and reg_state.get(a).staged)
     )
 
-  // 4. Every registered user buffer has live backing memory.
   val inv_registered_backing_live: bool =
     reg_state.keys().forall(a => backing_mem.contains(a))
 
-  // 5. Any pinned buffer is registered and active (never unregistering or freed).
+  // Any pinned buffer is registered and `RActive` (never `RPublishing`, `RUnregistering`, or freed).
   val inv_pinned_buffers_active: bool =
     USER_ADDRS.forall(a =>
       pins.get(a) >= 0 and (
@@ -300,7 +281,8 @@ module memory_registry {
   // =========================================================================
   run directAllocAndFreeTest = {
     init
-      .then(allocateDirectOk(1))
+      .then(beginRegister(1, false))
+      .then(finishPublishOk(1))
       .then(beginUnregister(1))
       .then(finishUnregisterOk(1, true, true))
       .expect(
@@ -310,14 +292,24 @@ module memory_registry {
       )
   }
 
+  run publishRollbackLeavesZeroLeaksTest = {
+    init
+      .then(beginRegister(2, true))
+      .then(finishPublishRollback(2))
+      .expect(
+        backing_mem.size() == 0
+          and hca_mrs.keys().size() == 0
+          and all_invariants
+      )
+  }
+
   run hcaDeregErrPreventsUafThenRetrySucceedsTest = {
     init
-      .then(allocateStagedOk(2))
+      .then(beginRegister(2, true))
+      .then(finishPublishOk(2))
       .then(beginUnregister(2))
       .then(finishUnregisterHcaErr(2))
-      // Backing memory and staging buffer remain live while HCA MR is still registered
       .then(beginUnregister(2))
-      // Even if control-plane publish fails, `free()` cleans up both user & staging memory
       .then(finishUnregisterOk(2, true, false))
       .expect(
         backing_mem.size() == 0

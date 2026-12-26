@@ -7,15 +7,17 @@
 //   3. `refresh_remote` rejects descriptor name mismatches and unknown IDs.
 //   4. `version` is strictly monotonic on every mutating operation.
 module segment_manager {
+  import maps_lib.* from "./lib/maps"
 
   type SegId = int
   type NameId = int
 
-  type ActionTag = {
-    kind: str,
-    arg1: int,
-    arg2: int
-  }
+  type LastAction =
+    | Init
+    | OpenRemote({ name: NameId, returned_id: SegId })
+    | RefreshRemote({ id: SegId, desc_name: NameId })
+    | RefreshRemoteMismatch({ id: SegId, desc_name: NameId })
+    | CloseRemote(SegId)
 
   pure val LOCAL_SEG_ID: SegId = 0
   pure val LOCAL_NAME: NameId = 0
@@ -27,7 +29,7 @@ module segment_manager {
   var name_to_id: NameId -> SegId
   var id_to_name: SegId -> NameId
   var cache_rev: SegId -> int
-  var last_action: ActionTag
+  var last_action: LastAction
 
   action init = all {
     next_id' = 1,
@@ -35,7 +37,7 @@ module segment_manager {
     name_to_id' = Map(),
     id_to_name' = Map(),
     cache_rev' = Map(),
-    last_action' = { kind: "Init", arg1: 0, arg2: 0 },
+    last_action' = Init,
   }
 
   // Open a remote segment by name. Colliding with LOCAL_NAME is a no-op returning LOCAL_SEG_ID.
@@ -47,7 +49,7 @@ module segment_manager {
       name_to_id' = name_to_id,
       id_to_name' = id_to_name,
       cache_rev' = cache_rev,
-      last_action' = { kind: "OpenRemote", arg1: name, arg2: LOCAL_SEG_ID },
+      last_action' = OpenRemote({ name: name, returned_id: LOCAL_SEG_ID }),
     } else if (name_to_id.keys().contains(name)) {
       val id = name_to_id.get(name)
       all {
@@ -56,7 +58,7 @@ module segment_manager {
         name_to_id' = name_to_id,
         id_to_name' = id_to_name,
         cache_rev' = cache_rev.put(id, cache_rev.get(id) + 1),
-        last_action' = { kind: "OpenRemote", arg1: name, arg2: id },
+        last_action' = OpenRemote({ name: name, returned_id: id }),
       }
     } else {
       val id = next_id
@@ -66,7 +68,7 @@ module segment_manager {
         name_to_id' = name_to_id.put(name, id),
         id_to_name' = id_to_name.put(id, name),
         cache_rev' = cache_rev.put(id, 1),
-        last_action' = { kind: "OpenRemote", arg1: name, arg2: id },
+        last_action' = OpenRemote({ name: name, returned_id: id }),
       }
     }
   }
@@ -81,29 +83,27 @@ module segment_manager {
       name_to_id' = name_to_id,
       id_to_name' = id_to_name,
       cache_rev' = cache_rev.put(id, cache_rev.get(id) + 1),
-      last_action' = { kind: "RefreshRemote", arg1: id, arg2: descName },
+      last_action' = RefreshRemote({ id: id, desc_name: descName }),
     } else all {
       next_id' = next_id,
       version' = version,
       name_to_id' = name_to_id,
       id_to_name' = id_to_name,
       cache_rev' = cache_rev,
-      last_action' = { kind: "RefreshRemoteMismatch", arg1: id, arg2: descName },
+      last_action' = RefreshRemoteMismatch({ id: id, desc_name: descName }),
     }
   }
 
   action closeRemote(id: SegId): bool = all {
     id_to_name.keys().contains(id),
     val name = id_to_name.get(id)
-    val remIds = id_to_name.keys().exclude(Set(id))
-    val remNames = name_to_id.keys().exclude(Set(name))
     all {
       next_id' = next_id,
       version' = version + 1,
-      name_to_id' = remNames.mapBy(n => name_to_id.get(n)),
-      id_to_name' = remIds.mapBy(i => id_to_name.get(i)),
-      cache_rev' = remIds.mapBy(i => cache_rev.get(i)),
-      last_action' = { kind: "CloseRemote", arg1: id, arg2: 0 },
+      name_to_id' = mapRemove(name_to_id, name),
+      id_to_name' = mapRemove(id_to_name, id),
+      cache_rev' = mapRemove(cache_rev, id),
+      last_action' = CloseRemote(id),
     }
   }
 

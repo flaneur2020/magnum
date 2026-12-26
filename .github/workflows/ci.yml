@@ -134,7 +134,7 @@ jobs:
 
       - name: Symbolically verify Quint invariants with Apalache
         run: |
-          for spec in quint/memory_registry.qnt quint/resource_lifecycle.qnt quint/qp_lifecycle.qnt quint/rail_circuit_breaker.qnt quint/sieve_cache.qnt quint/batch_lifecycle.qnt quint/quota_scheduler.qnt quint/segment_manager.qnt quint/sim_network.qnt quint/memory_space.qnt quint/queued_timeout.qnt quint/sharded_cq.qnt; do
+          for spec in quint/memory_registry.qnt quint/worker_lease.qnt quint/bounded_pools.qnt quint/qp_lifecycle.qnt quint/rail_circuit_breaker.qnt quint/sieve_cache.qnt quint/batch_lifecycle.qnt quint/quota_scheduler.qnt quint/segment_manager.qnt quint/sim_network.qnt quint/memory_space.qnt quint/queued_timeout.qnt quint/sharded_cq.qnt; do
             quint verify "$spec" --invariant=all_invariants --max-steps=8
           done
 

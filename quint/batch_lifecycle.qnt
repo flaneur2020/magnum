@@ -20,17 +20,20 @@ module batch_lifecycle {
     | TCompleted
     | TFailed
 
-  type ActionTag = {
-    kind: str,
-    arg1: int
-  }
+  type LastAction =
+    | Init
+    | AllocBatch(int)
+    | SubmitTask(TaskId)
+    | ResolveTaskOk(TaskId)
+    | ResolveTaskErr(TaskId)
+    | FreeBatch
 
   pure val MAX_TASKS: int = 3
 
   var batch_exists: bool
   var next_task_id: TaskId
   var tasks: TaskId -> TaskStatus
-  var last_action: ActionTag
+  var last_action: LastAction
 
   pure def overallStatus(batchExists: bool, ts: TaskId -> TaskStatus): BatchStatus =
     if (not(batchExists) or ts.keys().size() == 0) BInitial
@@ -42,7 +45,7 @@ module batch_lifecycle {
     batch_exists' = false,
     next_task_id' = 1,
     tasks' = Map(),
-    last_action' = { kind: "Init", arg1: 0 },
+    last_action' = Init,
   }
 
   action allocBatch: bool = all {
@@ -50,7 +53,7 @@ module batch_lifecycle {
     batch_exists' = true,
     next_task_id' = 1,
     tasks' = Map(),
-    last_action' = { kind: "AllocBatch", arg1: MAX_TASKS },
+    last_action' = AllocBatch(MAX_TASKS),
   }
 
   action submitTask: bool = all {
@@ -61,7 +64,7 @@ module batch_lifecycle {
       batch_exists' = true,
       next_task_id' = next_task_id + 1,
       tasks' = tasks.put(tid, TPending),
-      last_action' = { kind: "SubmitTask", arg1: tid },
+      last_action' = SubmitTask(tid),
     }
   }
 
@@ -72,7 +75,7 @@ module batch_lifecycle {
     batch_exists' = true,
     next_task_id' = next_task_id,
     tasks' = tasks.put(tid, TCompleted),
-    last_action' = { kind: "ResolveTaskOk", arg1: tid },
+    last_action' = ResolveTaskOk(tid),
   }
 
   action resolveTaskErr(tid: TaskId): bool = all {
@@ -82,7 +85,7 @@ module batch_lifecycle {
     batch_exists' = true,
     next_task_id' = next_task_id,
     tasks' = tasks.put(tid, TFailed),
-    last_action' = { kind: "ResolveTaskErr", arg1: tid },
+    last_action' = ResolveTaskErr(tid),
   }
 
   action freeBatch: bool = all {
@@ -91,7 +94,7 @@ module batch_lifecycle {
     batch_exists' = false,
     next_task_id' = 1,
     tasks' = Map(),
-    last_action' = { kind: "FreeBatch", arg1: 0 },
+    last_action' = FreeBatch,
   }
 
   action step = any {

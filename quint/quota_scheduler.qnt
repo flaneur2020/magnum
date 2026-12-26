@@ -16,18 +16,17 @@ module quota_scheduler {
     beta0_us: int
   }
 
-  type ActionTag = {
-    kind: str,
-    arg1: int,
-    arg2: int,
-    arg3: int
-  }
+  type LastAction =
+    | Init
+    | Debit({ nic: NicId, bytes: int })
+    | Credit({ nic: NicId, bytes: int, observed_us: int })
+    | LoadTopology(int)
 
   pure val NICS: Set[NicId] = Set(0, 1, 2)
   pure val MAX_BYTES: int = 4096
 
   var devices: NicId -> DeviceState
-  var last_action: ActionTag
+  var last_action: LastAction
 
   pure def safeBw(bw: int): int = if (bw > 0) bw else 1
   pure def safeBeta(b: int): int = if (b >= 0) b else 0
@@ -41,7 +40,7 @@ module quota_scheduler {
       0 -> { bw_gbps: 100, active_bytes: 0, beta0_us: 0 },
       1 -> { bw_gbps: 100, active_bytes: 0, beta0_us: 0 }
     ),
-    last_action' = { kind: "Init", arg1: 0, arg2: 0, arg3: 0 },
+    last_action' = Init,
   }
 
   action debit(nic: NicId, bytes: int): bool = all {
@@ -51,7 +50,7 @@ module quota_scheduler {
     val d = devices.get(nic)
     all {
       devices' = devices.put(nic, { ...d, active_bytes: d.active_bytes + bytes }),
-      last_action' = { kind: "Debit", arg1: nic, arg2: bytes, arg3: 0 },
+      last_action' = Debit({ nic: nic, bytes: bytes }),
     }
   }
 
@@ -67,7 +66,7 @@ module quota_scheduler {
     val newBeta = (19 * safeBeta(d.beta0_us) + overhead) / 20
     all {
       devices' = devices.put(nic, { ...d, active_bytes: newActive, beta0_us: newBeta }),
-      last_action' = { kind: "Credit", arg1: nic, arg2: bytes, arg3: observedUs },
+      last_action' = Credit({ nic: nic, bytes: bytes, observed_us: observedUs }),
     }
   }
 
@@ -86,7 +85,7 @@ module quota_scheduler {
         if (devices.keys().contains(n)) devices.get(n)
         else { bw_gbps: 100, active_bytes: 0, beta0_us: 0 }
       ),
-      last_action' = { kind: "LoadTopology", arg1: mask, arg2: 0, arg3: 0 },
+      last_action' = LoadTopology(mask),
     }
   }
 

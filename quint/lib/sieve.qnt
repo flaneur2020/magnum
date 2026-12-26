@@ -4,6 +4,7 @@
 // so hand movement, wrap-to-tail on head removal, and deferred reclamation have
 // a single source of truth.
 module sieve_lib {
+  import maps_lib.* from "./maps"
 
   type SieveState[k] = {
     active: k -> int,
@@ -20,9 +21,6 @@ module sieve_lib {
     hand: -1,
     waiting: Set()
   }
-
-  pure def sieveRemoveMapKey(m: k -> v, key: k): k -> v =
-    m.keys().exclude(Set(key)).mapBy(x => m.get(x))
 
   pure def sieveRemoveAt(xs: List[k], idx: int): List[k] =
     xs.slice(0, idx).concat(xs.slice(idx + 1, xs.length()))
@@ -76,8 +74,8 @@ module sieve_lib {
         else if (stepRes.victimIdx > 0) stepRes.victimIdx - 1
         else newOrder.length() - 1
       {
-        active: sieveRemoveMapKey(s.active, victimKey),
-        visited: sieveRemoveMapKey(stepRes.vmap, victimKey),
+        active: mapRemove(s.active, victimKey),
+        visited: mapRemove(stepRes.vmap, victimKey),
         order: newOrder,
         hand: newHand,
         waiting: s.waiting.union(Set(victimEp))
@@ -91,8 +89,8 @@ module sieve_lib {
         val oldId = s.active.get(key)
         val rm = sieveRemoveFromOrder(s.order, s.hand, key)
         {
-          active: sieveRemoveMapKey(s.active, key),
-          visited: sieveRemoveMapKey(s.visited, key),
+          active: mapRemove(s.active, key),
+          visited: mapRemove(s.visited, key),
           order: rm.order,
           hand: rm.hand,
           waiting: if (oldId != epId) s.waiting.union(Set(oldId)) else s.waiting
@@ -120,8 +118,8 @@ module sieve_lib {
       val epId = s.active.get(key)
       val rm = sieveRemoveFromOrder(s.order, s.hand, key)
       {
-        active: sieveRemoveMapKey(s.active, key),
-        visited: sieveRemoveMapKey(s.visited, key),
+        active: mapRemove(s.active, key),
+        visited: mapRemove(s.visited, key),
         order: rm.order,
         hand: rm.hand,
         waiting: s.waiting.union(Set(epId))
