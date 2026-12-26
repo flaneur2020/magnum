@@ -4,7 +4,8 @@
 //! compiles cleanly without requiring the CUDA Toolkit at build time.
 
 use std::collections::BTreeMap;
-use std::os::raw::{c_int, c_uint, c_void};
+use std::ffi::CStr;
+use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::dynlib::DynLib;
@@ -39,6 +40,7 @@ type FnCuPointerSetAttribute =
     unsafe extern "C" fn(*const c_void, c_uint, CuDevicePtr) -> CuResult;
 type FnCuMemGetHandleForAddressRange =
     unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, c_int, u64) -> CuResult;
+type FnCuDeviceGetPciBusId = unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> CuResult;
 
 /// Dynamically loaded CUDA Driver API (`libcuda.so.1`) symbol table.
 pub struct CudaLoader {
@@ -56,6 +58,7 @@ pub struct CudaLoader {
     cu_memcpy_dtod: FnCuMemcpyDtoD,
     cu_pointer_set_attribute: FnCuPointerSetAttribute,
     cu_mem_get_handle_for_address_range: Option<FnCuMemGetHandleForAddressRange>,
+    cu_device_get_pci_bus_id: Option<FnCuDeviceGetPciBusId>,
 }
 
 impl CudaLoader {
@@ -81,6 +84,7 @@ impl CudaLoader {
             let cu_pointer_set_attribute = lib.symbol("cuPointerSetAttribute")?;
             let cu_mem_get_handle_for_address_range =
                 lib.optional_symbol("cuMemGetHandleForAddressRange");
+            let cu_device_get_pci_bus_id = lib.optional_symbol("cuDeviceGetPCIBusId");
 
             Ok(Arc::new(Self {
                 _lib: lib,
@@ -97,6 +101,7 @@ impl CudaLoader {
                 cu_memcpy_dtod,
                 cu_pointer_set_attribute,
                 cu_mem_get_handle_for_address_range,
+                cu_device_get_pci_bus_id,
             }))
         }
     }
@@ -132,6 +137,36 @@ impl CudaLoader {
             )
         };
         rc == CUDA_SUCCESS && supported != 0
+    }
+
+    /// Query the lowercase PCI bus ID (e.g. `"0000:01:00.0"`) for CUDA device `ordinal`.
+    pub fn device_pci_bus_id(&self, ordinal: usize) -> Result<String> {
+        let Some(f) = self.cu_device_get_pci_bus_id else {
+            return Err(MagnumError::Transport(
+                "libcuda.so.1 does not export cuDeviceGetPCIBusId".into(),
+            ));
+        };
+        let ord = c_int::try_from(ordinal).map_err(|_| {
+            MagnumError::NotFound(format!("CUDA device ordinal out of range: {ordinal}"))
+        })?;
+        let mut dev: CuDevice = 0;
+        let rc = unsafe { (self.cu_device_get)(&mut dev, ord) };
+        if rc != CUDA_SUCCESS {
+            return Err(MagnumError::NotFound(format!(
+                "CUDA device {ordinal} not found (rc={rc})"
+            )));
+        }
+        let mut buf = [0 as c_char; 64];
+        let rc = unsafe { f(buf.as_mut_ptr(), buf.len() as c_int, dev) };
+        if rc != CUDA_SUCCESS {
+            return Err(MagnumError::Transport(format!(
+                "cuDeviceGetPCIBusId({ordinal}) failed: {rc}"
+            )));
+        }
+        let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        Ok(s)
     }
 }
 
