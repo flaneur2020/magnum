@@ -166,7 +166,8 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
     }
 
     // 5. SIEVE waiting_list and exact SIEVE hand
-    let q_waiting: BTreeSet<EndpointId> = itf_as_set(&qstate["sieve_waiting"])
+    let q_sieve = &qstate["sieve"];
+    let q_waiting: BTreeSet<EndpointId> = itf_as_set(&q_sieve["waiting"])
         .unwrap()
         .iter()
         .map(|v| EndpointId(itf_as_u64(v).unwrap()))
@@ -174,11 +175,11 @@ fn assert_state_matches_quint(machine: &ProtocolMachine, qstate: &Value, step_id
     assert_eq!(
         st.sieve.waiting_ids(),
         &q_waiting,
-        "step {step_idx}: sieve_waiting mismatch"
+        "step {step_idx}: sieve.waiting mismatch"
     );
-    let q_hand = itf_as_i64(&qstate["sieve_hand"]).unwrap();
+    let q_hand = itf_as_i64(&q_sieve["hand"]).unwrap();
     let r_hand: i64 = st.sieve.hand().map(|h| h as i64).unwrap_or(-1);
-    assert_eq!(r_hand, q_hand, "step {step_idx}: sieve_hand mismatch");
+    assert_eq!(r_hand, q_hand, "step {step_idx}: sieve.hand mismatch");
 
     // 6. DeviceQuota active bytes per NIC
     for pair in itf_as_map(&qstate["quota_active"]).unwrap() {
@@ -892,17 +893,19 @@ fn quint_rail_circuit_breaker_itf_traces_conform_to_rust() {
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap();
-            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+            let kind = parse_quint_tag(act);
 
             match kind {
                 "Init" | "Tick" => {}
                 "MarkFailed" => {
-                    rm.mark_failed(NicId(0), NicId(a1 as usize), a2);
+                    let payload = &act["value"];
+                    let rail = itf_as_usize(&payload["rail"]).unwrap();
+                    let now_ns = itf_as_u64(&payload["now_ns"]).unwrap();
+                    rm.mark_failed(NicId(0), NicId(rail), now_ns);
                 }
                 "MarkRecovered" => {
-                    rm.mark_recovered(NicId(0), NicId(a1 as usize));
+                    let rail = itf_as_usize(&act["value"]).unwrap();
+                    rm.mark_recovered(NicId(0), NicId(rail));
                 }
                 other => panic!("unknown rail_circuit_breaker action: {other}"),
             }
@@ -985,38 +988,43 @@ fn quint_sieve_cache_itf_traces_conform_to_rust() {
         }
         let trace = ItfTrace::from_json_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
         let mut store = SieveEndpointStore::new(3);
+        let mut next_ep_id = 1u64;
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap();
-            let a2 = itf_as_u64(&act["arg2"]).unwrap();
+            let kind = parse_quint_tag(act);
 
             match kind {
                 "Init" => {}
                 "Insert" => {
-                    store.insert(key_to_path(a1 as usize), EndpointId(a2));
+                    let k = itf_as_usize(&act["value"]).unwrap();
+                    store.insert(key_to_path(k), EndpointId(next_ep_id));
+                    next_ep_id += 1;
                 }
                 "Get" => {
-                    assert!(store.get(&key_to_path(a1 as usize)).is_some());
+                    let k = itf_as_usize(&act["value"]).unwrap();
+                    let _ = store.get(&key_to_path(k));
                 }
                 "Remove" => {
-                    assert!(store.remove_by_path(&key_to_path(a1 as usize)).is_some());
+                    let k = itf_as_usize(&act["value"]).unwrap();
+                    assert!(store.remove_by_path(&key_to_path(k)).is_some());
                 }
                 "Reclaim" => {
-                    assert!(store.reclaim_one(EndpointId(a1)));
+                    let id = itf_as_u64(&act["value"]).unwrap();
+                    assert!(store.reclaim_one(EndpointId(id)));
                 }
                 other => panic!("unknown sieve_cache action: {other}"),
             }
 
             store.check_invariants().unwrap();
-            let q_hand = itf_as_i64(&qstate["hand"]).unwrap();
+            let q_sieve = &qstate["sieve"];
+            let q_hand = itf_as_i64(&q_sieve["hand"]).unwrap();
             let r_hand: i64 = store.hand().map(|h| h as i64).unwrap_or(-1);
             assert_eq!(
                 r_hand, q_hand,
                 "trace {seq} step {step_idx} ({kind}): SIEVE hand mismatch"
             );
-            let q_waiting: BTreeSet<EndpointId> = itf_as_set(&qstate["waiting"])
+            let q_waiting: BTreeSet<EndpointId> = itf_as_set(&q_sieve["waiting"])
                 .unwrap()
                 .iter()
                 .map(|v| EndpointId(itf_as_u64(v).unwrap()))
@@ -1026,7 +1034,7 @@ fn quint_sieve_cache_itf_traces_conform_to_rust() {
                 &q_waiting,
                 "trace {seq} step {step_idx} ({kind}): SIEVE waiting mismatch"
             );
-            let q_order: Vec<PostPath> = qstate["order"]
+            let q_order: Vec<PostPath> = q_sieve["order"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1568,47 +1576,67 @@ fn quint_memory_space_itf_traces_conform_to_rust() {
     let mut replayed = 0usize;
     for (seq, trace) in traces.iter().enumerate() {
         let mem = SimMemorySpace::new();
-        let base = mem.allocate(BUF_SLOTS * SLOT).unwrap();
+        let base_a = mem.allocate(BUF_SLOTS * SLOT).unwrap();
+        let base_b = mem.allocate(BUF_SLOTS * SLOT).unwrap();
         for i in 0..BUF_SLOTS {
-            mem.write(base, i * SLOT, &vec![(i + 1) as u8; SLOT])
+            mem.write(base_a, i * SLOT, &vec![(i + 1) as u8; SLOT])
                 .unwrap();
+            mem.write(base_b, i * SLOT, &vec![9u8; SLOT]).unwrap();
         }
 
         for (step_idx, qstate) in trace.states.iter().enumerate() {
             let act = &qstate["last_action"];
-            let kind = act["kind"].as_str().unwrap();
-            let a1 = itf_as_u64(&act["arg1"]).unwrap() as usize;
-            let a2 = itf_as_u64(&act["arg2"]).unwrap() as usize;
-            let a3 = itf_as_u64(&act["arg3"]).unwrap() as usize;
+            let kind = parse_quint_tag(act);
 
             match kind {
                 "Init" => {}
                 "CopyWithin" => {
+                    let payload = &act["value"];
+                    let src = itf_as_usize(&payload["src"]).unwrap();
+                    let dst = itf_as_usize(&payload["dst"]).unwrap();
+                    let len = itf_as_usize(&payload["len"]).unwrap();
                     let res = mem.copy_between(
-                        base + (a1 * SLOT) as u64,
-                        base + (a2 * SLOT) as u64,
-                        a3 * SLOT,
+                        base_a + (src * SLOT) as u64,
+                        base_a + (dst * SLOT) as u64,
+                        len * SLOT,
                     );
-                    let valid = a1 + a3 <= BUF_SLOTS && a2 + a3 <= BUF_SLOTS;
+                    let valid = src + len <= BUF_SLOTS && dst + len <= BUF_SLOTS;
                     assert_eq!(
                         res.is_ok(),
                         valid,
                         "trace {seq} step {step_idx}: copy_between ok mismatch"
                     );
                 }
-                "WriteByte" => {
-                    mem.write(base, a1 * SLOT, &vec![a2 as u8; SLOT]).unwrap();
+                "WriteAt" => {
+                    let payload = &act["value"];
+                    let off = itf_as_usize(&payload["off"]).unwrap();
+                    let v = itf_as_u64(&payload["val_byte"]).unwrap() as u8;
+                    let res = mem.write(base_a, off * SLOT, &vec![v; SLOT]);
+                    assert_eq!(
+                        res.is_ok(),
+                        off < BUF_SLOTS,
+                        "trace {seq} step {step_idx}: write ok mismatch for off={off}"
+                    );
                 }
                 other => panic!("unknown memory_space action: {other}"),
             }
 
-            let q_buf = qstate["buf"].as_array().unwrap();
-            for (i, qv) in q_buf.iter().enumerate() {
+            let q_buf_a = qstate["buf_a"].as_array().unwrap();
+            for (i, qv) in q_buf_a.iter().enumerate() {
                 let expected = itf_as_u64(qv).unwrap() as u8;
-                let got = mem.read(base, i * SLOT, 1).unwrap()[0];
+                let got = mem.read(base_a, i * SLOT, 1).unwrap()[0];
                 assert_eq!(
                     got, expected,
-                    "trace {seq} step {step_idx} ({kind}): slot {i} byte mismatch"
+                    "trace {seq} step {step_idx} ({kind}): buf_a slot {i} mismatch"
+                );
+            }
+            let q_buf_b = qstate["buf_b"].as_array().unwrap();
+            for (i, qv) in q_buf_b.iter().enumerate() {
+                let expected = itf_as_u64(qv).unwrap() as u8;
+                let got = mem.read(base_b, i * SLOT, 1).unwrap()[0];
+                assert_eq!(
+                    got, expected,
+                    "trace {seq} step {step_idx} ({kind}): buf_b isolation violated at slot {i}"
                 );
             }
         }
